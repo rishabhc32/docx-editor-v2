@@ -1,14 +1,19 @@
 // Cells a column decision removed from a row that still shows (task 9.7).
 
 import { findNode } from '../../../store/package/ooxml-edit.ts';
-import type { OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.ts';
-import { applyTreeOp } from '../../../store/store/tree-op-apply.ts';
+import {
+  WML_NAMESPACE_URI,
+  type OoxmlElement,
+  type OoxmlNode,
+} from '../../../store/package/ooxml-tree.ts';
 import { resolveRevisions } from '../../../store/store/tree-op-revisions.ts';
-import { compactRevisionGrid } from '../../../store/store/revision-table-rebuild.ts';
-import { cellsCoveringColumn } from '../../../store/store/tree-op-table-merged-columns.ts';
-import { readEditableTableTopology } from '../../../store/store/tree-op-table-topology.ts';
+import {
+  compactRevisionGrid,
+  spaceReceivers,
+} from '../../../store/store/revision-table-rebuild.ts';
 import { build, revisionAttributes } from '../../../store/store/tree-op-tracked.ts';
-import { itemAt, statusOf } from '../model/document.ts';
+import { mintedChange } from '../change/ids.ts';
+import { isLentWidth, itemAt, statusOf } from '../model/document.ts';
 import {
   loadedSpace,
   tokenSpace,
@@ -16,7 +21,7 @@ import {
   type OrderedItem,
   type OrderedPropertyTarget,
 } from '../model/types.ts';
-import { attributeOf, isWml, withChildren, withId } from '../ooxml-nodes.ts';
+import { attributeOf, childNamed, isWml, withChildren, withId } from '../ooxml-nodes.ts';
 import type { ComposeContext } from './context.ts';
 import { withStoryBlocks } from './paragraph-ops.ts';
 import { acceptedAndPending, containerPropertiesAfter } from './properties.ts';
@@ -25,11 +30,11 @@ import { acceptedAndPending, containerPropertiesAfter } from './properties.ts';
 export interface RemovedCell {
   /** The cell's node id in the drawn table. */
   readonly id: string;
-  /** `direct`: an organiser's direct column; `tracked`: a suggestion's. */
-  readonly how: 'tracked' | 'direct';
   readonly suggestion: string;
   /** The shown grid was taken while the cell showed (a tie-break; the count decides). */
   readonly held: boolean;
+  /** The cell is its column's insertion, rejected or taken back: its width was lent. */
+  readonly inserted: boolean;
 }
 
 /**
@@ -43,13 +48,19 @@ export interface RemovedColumns {
   readonly cells: readonly RemovedCell[];
 }
 
+/** A table whose grid a decision joined (`decisionOn`), before and after, and that decision. */
+export interface JoinedGrid {
+  readonly before: OoxmlElement;
+  readonly after: OoxmlElement;
+  readonly suggestion: string;
+}
+
 export const isRow = (n: OoxmlNode): boolean => n.kind === 'tableRow' || isWml(n, 'tr');
 export const isCell = (n: OoxmlNode): boolean => n.kind === 'tableCell' || isWml(n, 'tc');
 
 /** The change that made an item (its node id is minted from it, `n:<change>.<k>`), or `file`. */
 function creation(item: OrderedItem): string {
-  const node = loadedSpace(item.space)?.node ?? '';
-  return node.startsWith('n:') ? node.slice(2, node.lastIndexOf('.')) : 'file';
+  return mintedChange(loadedSpace(item.space)?.node ?? '', 'n') ?? 'file';
 }
 
 /**
@@ -67,6 +78,10 @@ function appliedRecords(
   const { accepted, pending } = acceptedAndPending(ctx, records);
   return [...accepted, ...pending];
 }
+
+/** Whether a cell's record sets its width: a whole `w:tcPr`, or one that names `w:tcW`. */
+const setsWidth = (record: OrderedElementRecord): boolean =>
+  record.merge?.includes(`${WML_NAMESPACE_URI} tcW`) ?? true;
 
 /** The record whose properties a target shows, or null for the container's own (the file's). */
 export function shownRecord(
@@ -87,18 +102,26 @@ export function shownRecord(
  * column is not removed again.
  */
 export function holdsCell(
+  ctx: ComposeContext,
   record: OrderedElementRecord | null,
   owner: OrderedItem,
   cell: OrderedItem
 ): boolean {
   if (record?.tableCells !== undefined) return record.tableCells.includes(cell.space);
-  return creation(owner) === creation(cell);
+
+  // A direct change's cells are the table's own, as a fold reads them
+  const direct = (item: OrderedItem) =>
+    item.by !== null && ctx.doc.suggestions.get(item.by)?.direct === true;
+  return direct(owner) || direct(cell) || creation(owner) === creation(cell);
 }
 
 /**
  * Why a cell that shows nowhere was removed by a decision on its column, while the table's
  * widths still hold that column; null otherwise (its row or table went, or the widths were
- * taken after it went). Only called for a cell of a row that shows.
+ * taken after it went). A direct column is no decision: its own grid record took its column, and
+ * a cell it removed just goes, as after a fold, which holds no such cell, and as in the editor
+ * alone (a reject of a record it was made over gives that record's grid back, which the decision
+ * fits to the cells). Only called for a cell of a row that shows.
  */
 export function removedColumnCell(
   ctx: ComposeContext,
@@ -109,12 +132,11 @@ export function removedColumnCell(
 
   // A container around it went: not a column decision
   if (ctx.containerWent(open)) return null;
-  const held = holdsCell(shownRecord(ctx, table, 'tblGrid'), table, open);
-  const removedBy = (suggestion: string): Omit<RemovedCell, 'id'> => ({
-    held,
-    how: ctx.doc.suggestions.get(suggestion)?.direct === true ? 'direct' : 'tracked',
-    suggestion,
-  });
+  const held = holdsCell(ctx, shownRecord(ctx, table, 'tblGrid'), table, open);
+  const removedBy = (suggestion: string): Omit<RemovedCell, 'id'> | null =>
+    ctx.doc.suggestions.get(suggestion)?.direct === true
+      ? null
+      : { held, suggestion, inserted: suggestion === open.by };
   if (open.by !== null && (open.retracted || ctx.rejectedOrDrawnSo(open.by)))
     return removedBy(open.by);
   if (open.retracted) return null;
@@ -212,77 +234,145 @@ function withoutCells(table: OoxmlElement, ids: ReadonlySet<string>): OoxmlEleme
   );
 }
 
-/**
- * The direct removed cells that fill whole grid columns: those grid columns' ids. An organiser's
- * direct column follows the editor's untracked ops: its grid column goes with no width given to
- * anyone, as the engine's `deleteTableColumn` removes it.
- */
-function wholeDirectColumns(
-  table: OoxmlElement,
-  root: OoxmlElement,
-  direct: ReadonlySet<string>
-): string[] {
-  const read = readEditableTableTopology(root, table.id);
-  if (!read.ok || !read.topology.grid) return [];
-  const { topology } = read;
-  const { gridColumns, rows } = topology;
-  if (!topology.hasMerge) {
-    const out: string[] = [];
-    gridColumns.forEach((column, index) => {
-      if (rows.length > 0 && rows.every(({ cells }) => direct.has(cells[index]?.id ?? '')))
-        out.push(column.id);
-    });
-    return out;
-  }
-
-  // With merged cells, the engine deletes the cell of each row that covers the column (Word's
-  // rule), and keeps the ids of the columns left of it: from the last column, each covering set
-  // once
-  const out: string[] = [];
-  const taken = new Set<string>();
-  for (const column of [...gridColumns].reverse()) {
-    const covering = (cellsCoveringColumn(topology, column.id) ?? []).filter((c) => c !== null);
-    if (covering.length === 0 || !covering.every((c) => direct.has(c.id))) continue;
-    if (covering.every((c) => taken.has(c.id))) continue;
-    for (const c of covering) taken.add(c.id);
-    out.push(column.id);
-  }
-
-  return out;
+/** The survivors of the rows a decision removes cells from, as the engine holds them before it. */
+interface Survivors {
+  /** The cells whose shown `w:tcPr` the decision must not widen. */
+  readonly kept: ReadonlySet<string>;
+  /** The `w:tcW` a removed column lent each cell it took width from, by the cell's node id. */
+  readonly lent: ReadonlyMap<string, OoxmlElement>;
 }
 
 /**
- * A survivor's `w:tcPr` the decision must not widen: its shown properties were taken when a
- * removed cell of its row did not show (already removed, or not added yet), so they hold no
- * width that cell lent.
+ * The survivors of each row with a removed cell, by how the engine holds them before the
+ * decision. A cell whose width (`w:tcW`) a record taken while the removed cell showed sets is
+ * widened by the engine's rule. A cell a removed column took width from, under that column's
+ * record, shows the width it lent (`lent`): Word writes no record of it, so the cell shows its
+ * width from before the column, where the engine holds it lent until the decision gives the
+ * removed cell's width back. A record that keeps the width (a cell alignment) shows it lent too.
+ * Any other cell whose width a record taken when the removed cell did not show (already removed,
+ * or not added yet) sets holds no width of it (`kept`). Only the removed cells whose space a cell
+ * takes (`spaceReceivers`, the engine's rule), or whose column it lent width to, change it: a
+ * record taken before another removed column came still holds the cell it takes space from. A
+ * column's record names the cell it took width from, so every other cell's own properties hold
+ * that column's cell. A removed cell that another removed column took width from shows that lent
+ * width too: the engine gives the column's own cell to the neighbour, so the removed cell gives
+ * only what is left of it. A removed cell shows the width its records gave it before the decision,
+ * its own column's too: a fold writes there the space it took from a column removed before.
  */
-function keptCellProperties(
+function survivorsOf(
   ctx: ComposeContext,
   drawn: OoxmlElement,
-  removed: ReadonlySet<string>
-): Set<string> {
-  const keep = new Set<string>();
+  removed: readonly RemovedCell[]
+): Survivors {
+  const columns = new Map(removed.map((r) => [r.id, r.suggestion]));
+  const suggestions = new Set(columns.values());
+  const kept = new Set<string>();
+  const lent = new Map<string, OoxmlElement>();
   for (const row of drawn.children) {
-    if (row.kind === 'textValue' || !isRow(row)) continue;
-    const cells = row.children.filter(
-      (c): c is OoxmlElement => c.kind !== 'textValue' && isCell(c)
-    );
-    const gone = cells.filter((c) => removed.has(c.id));
-    if (gone.length === 0) continue;
-    const goneItems = gone.flatMap((c) => {
-      const item = itemAt(ctx.story, { space: tokenSpace(ctx.doc.file, c.id), offset: 0 });
-      return item ? [item] : [];
+    // A row with no removed cell keeps its widths
+    if (row.kind === 'textValue' || !isRow(row) || !row.children.some((c) => columns.has(c.id))) {
+      continue;
+    }
+
+    const cells = row.children.flatMap((c) => {
+      const space = tokenSpace(ctx.doc.file, c.id);
+      const open =
+        c.kind !== 'textValue' && isCell(c) ? itemAt(ctx.story, { space, offset: 0 }) : null;
+      return open ? [{ id: c.id, open, lends: lendingsOf(ctx, open, suggestions) }] : [];
     });
-    for (const cell of cells) {
-      if (removed.has(cell.id)) continue;
-      const open = itemAt(ctx.story, { space: tokenSpace(ctx.doc.file, cell.id), offset: 0 });
-      if (!open) continue;
-      const shown = shownRecord(ctx, open, 'tcPr');
-      if (goneItems.some((item) => !holdsCell(shown, open, item))) keep.add(cell.id);
+    const gone = cells.filter((c) => columns.has(c.id));
+    const lending = new Set(cells.flatMap((c) => c.lends.map((r) => r.suggestion)));
+    const receivers = spaceReceivers(
+      row.children.flatMap((c) => (c.kind !== 'textValue' && isCell(c) ? [c] : [])),
+      new Set(gone.map((c) => c.id))
+    );
+    for (const { id, open, lends } of gone.length === 0 ? [] : cells) {
+      if (columns.has(id)) {
+        const column = columns.get(id);
+        const before = [
+          ...open.props.filter(
+            (r): r is OrderedElementRecord =>
+              r.kind === 'element' && r.target === 'tcPr' && r.suggestion === column
+          ),
+          ...appliedRecords(ctx, open, 'tcPr'),
+          ...lends.filter((r) => r.suggestion !== column),
+        ];
+        const width = lastWidth(before.filter(setsWidth).sort((a, b) => a.seq - b.seq));
+        if (width) {
+          lent.set(id, width);
+        }
+
+        continue;
+      }
+
+      const shown = appliedRecords(ctx, open, 'tcPr').filter(setsWidth).at(-1) ?? null;
+      const holds = (cell: (typeof gone)[number]): boolean => {
+        const column = columns.get(cell.id) ?? '';
+        if (shown !== null) {
+          return holdsCell(ctx, shown, open, cell.open);
+        }
+
+        const lender = lends.some((r) => r.suggestion === column);
+        return !lender && (lending.has(column) || holdsCell(ctx, null, open, cell.open));
+      };
+      const lentTo = new Set(lends.map((r) => r.suggestion));
+      const changing = gone.filter(
+        (cell) => receivers.get(cell.id) === id || lentTo.has(columns.get(cell.id) ?? '')
+      );
+      if (changing.every(holds)) {
+        continue;
+      }
+
+      const width = lentWidth(ctx, open, lends);
+      if (width) {
+        lent.set(id, width);
+      } else {
+        kept.add(id);
+      }
     }
   }
 
-  return keep;
+  return { kept, lent };
+}
+
+/**
+ * The `w:tcW` the last of a cell's lent width records gives, if any: none once a record made
+ * after it sets the cell's width (a direct width), which the cell shows, as the engine holds it.
+ */
+function lentWidth(
+  ctx: ComposeContext,
+  open: OrderedItem,
+  records: readonly OrderedElementRecord[]
+): OoxmlElement | undefined {
+  const last = records.at(-1);
+  if (last === undefined) {
+    return undefined;
+  }
+
+  const later = appliedRecords(ctx, open, 'tcPr').some((r) => r.seq > last.seq && setsWidth(r));
+  return later ? undefined : lastWidth(records);
+}
+
+/** The `w:tcW` the last of these width records gives, if any. */
+function lastWidth(records: readonly OrderedElementRecord[]): OoxmlElement | undefined {
+  const last = records.at(-1)?.element;
+  return last ? childNamed(last, 'tcW') : undefined;
+}
+
+/**
+ * The records of what removed columns (of `suggestions`) lent a cell, once they show no more:
+ * rejected, or taken back by their author.
+ */
+function lendingsOf(
+  ctx: ComposeContext,
+  open: OrderedItem,
+  suggestions: ReadonlySet<string>
+): OrderedElementRecord[] {
+  const shown = open.props.filter(isLentWidth).filter((r) => ctx.rejectedOrDrawnSo(r.suggestion));
+  const records = [...shown, ...open.takenBackLendings].filter((r) =>
+    suggestions.has(r.suggestion)
+  );
+  return records.sort((a, b) => a.seq - b.seq);
 }
 
 /** A cell's span over grid columns (`w:gridSpan`), 1 when absent. */
@@ -348,25 +438,6 @@ function wantedCells(drawn: OoxmlElement, removed: readonly RemovedCell[]): Remo
   return out;
 }
 
-/** A node without its change records (`w:...Change`), deep; bounded by the XML depth. */
-function withoutHistory(node: OoxmlElement, depth = 0): OoxmlElement {
-  if (depth > 64) return node;
-  const children: OoxmlNode[] = [];
-  let changed = false;
-  for (const child of node.children) {
-    if (child.kind !== 'textValue' && /Change$/.test(child.localName)) {
-      changed = true;
-      continue;
-    }
-
-    const next = child.kind === 'textValue' ? child : withoutHistory(child, depth + 1);
-    if (next !== child) changed = true;
-    children.push(next);
-  }
-
-  return changed ? withChildren(node, children) : node;
-}
-
 /** A row's or a cell's properties with the grid placement children `names` from `from`. */
 function withPlacement(
   owner: OoxmlElement,
@@ -387,9 +458,10 @@ function withPlacement(
   if (!own || own.kind === 'textValue') {
     if (next.length === 0) return owner;
 
-    // First: the engine's `compactRevisionGrid` puts a new `w:trPr` first; `w:tcPr` leads a cell
+    // First, as the engine's `compactRevisionGrid` puts it: after a row's `w:tblPrEx` (`CT_Row`)
     const made = build(mint(), 'generic', container, [], next);
-    return withChildren(owner, [made, ...owner.children]);
+    const at = owner.children.findIndex((c) => isWml(c, 'tblPrEx')) + 1;
+    return withChildren(owner, [...owner.children.slice(0, at), made, ...owner.children.slice(at)]);
   }
 
   const kept = own.children.filter((c) => !names.some((name) => isWml(c, name)));
@@ -414,43 +486,61 @@ const plainOf = (node: OoxmlNode): unknown =>
     ? node.value
     : [node.localName, node.attributes.map((a) => `${a.localName}=${a.value}`).sort()];
 
-/** The grid's widths, in order. */
-const gridWidths = (grid: OoxmlElement): string =>
-  JSON.stringify(
-    grid.children.flatMap((c) =>
-      c.kind !== 'textValue' && isWml(c, 'gridCol') ? [attributeOf(c, 'w') ?? ''] : []
-    )
-  );
-
 /**
- * The grid's record when it holds the grid as it is (a row height's anchor, Word's form): it
- * holds no old grid, so the join goes on and the record follows it.
+ * The decision (not a direct edit) this drawing makes on a table's, a row's or a cell's own labels
+ * or records, if any: the engine fits the table's grid to its cells after it (`withJoinedGrid`).
+ * Only the decision being written into the items (`settling`) and a drawing as if every pending
+ * suggestion were rejected make one: a decision made earlier is in the items already, and joins
+ * nothing a later edit leaves unused, as in the editor alone and after a fold.
  */
-function unchangedGridRecord(grid: OoxmlElement): OoxmlElement | undefined {
-  const record = grid.children.find((c) => isWml(c, 'tblGridChange'));
-  const old =
-    record && record.kind !== 'textValue' && record.children.find((c) => isWml(c, 'tblGrid'));
-  if (!record || record.kind === 'textValue' || !old || old.kind === 'textValue') return undefined;
-  return gridWidths(old) === gridWidths(grid) ? record : undefined;
+export function decisionOn(ctx: ComposeContext, open: OrderedItem): string | undefined {
+  const labels = [open.by, ...open.dels, ...open.props.map((record) => record.suggestion)];
+  return labels.find((id): id is string => {
+    const status = ctx.statusOf(id, 'decision');
+    if (id === null || status === undefined) {
+      return false;
+    }
+
+    const preview = ctx.options.pending === 'reject' && status === 'pending';
+    return preview || ctx.options.settling?.has(id) === true;
+  });
 }
 
 /**
- * The resolved table with its grid joined as the engine joins it (`compactRevisionGrid`: a
- * grid boundary no remaining cell uses goes, with its width given to the column before it).
- * The engine keeps the grid as it was while the table holds any pending change record; the
- * list joins it unless a pending grid record (`w:tblGridChange`) holds the old grid, so a
- * decision on a column gives the same table live and after a reopen.
+ * The table with its grid joined when this drawing makes a decision on it (`decisionOn`), kept
+ * for the settle step (`ctx.joinedGrids`); else as it is.
  */
-function withJoinedGrid(ctx: ComposeContext, resolved: OoxmlElement): OoxmlElement {
+export function joinedBy(
+  ctx: ComposeContext,
+  table: OoxmlElement,
+  decision: string | undefined
+): OoxmlElement {
+  if (decision === undefined) {
+    return table;
+  }
+
+  const joined = withJoinedGrid(ctx, table);
+  if (joined !== table) {
+    ctx.joinedGrids.push({ before: table, after: joined, suggestion: decision });
+  }
+
+  return joined;
+}
+
+/**
+ * The resolved table with its grid joined as the engine joins it (`compactRevisionGrid`): a grid
+ * boundary no remaining cell uses goes, with its width given to the column before it, unless a
+ * pending grid record holds another grid. So a decision on a column gives the same table live
+ * and after a reopen.
+ */
+export function withJoinedGrid(ctx: ComposeContext, resolved: OoxmlElement): OoxmlElement {
   const grid = resolved.children.find((c) => isWml(c, 'tblGrid'));
-  if (!grid || grid.kind === 'textValue') return resolved;
-  const unchanged = unchangedGridRecord(grid);
-  if (!unchanged && grid.children.some((c) => isWml(c, 'tblGridChange'))) return resolved;
-  const bare = withoutHistory(resolved);
-  const compacted = compactRevisionGrid(bare, ctx.mint);
-  if (compacted === bare) return resolved;
+  const compacted = compactRevisionGrid(resolved, ctx.mint);
   const newGrid = compacted.children.find((c) => isWml(c, 'tblGrid'));
-  if (!newGrid || newGrid.kind === 'textValue') return resolved;
+  if (compacted === resolved || !grid || !newGrid) {
+    return resolved;
+  }
+
   const rows = new Map<string, OoxmlElement>();
   const cells = new Map<string, OoxmlElement>();
   for (const row of compacted.children) {
@@ -460,39 +550,15 @@ function withJoinedGrid(ctx: ComposeContext, resolved: OoxmlElement): OoxmlEleme
       if (cell.kind !== 'textValue' && isCell(cell)) cells.set(cell.id, cell);
   }
 
-  const columns = newGrid.children.filter((c) => isWml(c, 'gridCol'));
   return withChildren(
     resolved,
     resolved.children.map((child) => {
       if (child === grid) {
-        // An unchanged grid record holds the joined grid too
-        const rest = grid.children.filter((c) => !isWml(c, 'gridCol'));
-        return withChildren(grid, [
-          ...columns,
-          ...rest.map((c) =>
-            c === unchanged ? withJoinedGridRecord(unchanged, columns, ctx.mint) : c
-          ),
-        ]);
+        return newGrid;
       }
 
       if (child.kind === 'textValue' || !isRow(child)) return child;
       return withRowPlacements(ctx, child, rows, cells);
-    })
-  );
-}
-
-/** A grid record whose old grid takes the joined grid's columns, under new ids. */
-function withJoinedGridRecord(
-  record: OoxmlElement,
-  columns: readonly OoxmlNode[],
-  mint: () => string
-): OoxmlElement {
-  return withChildren(
-    record,
-    record.children.map((old) => {
-      if (old.kind === 'textValue' || !isWml(old, 'tblGrid')) return old;
-      const copies = columns.map((col) => (col.kind === 'textValue' ? col : withId(col, mint())));
-      return withChildren(old, [...copies, ...old.children.filter((o) => !isWml(o, 'gridCol'))]);
     })
   );
 }
@@ -522,9 +588,8 @@ function withRowPlacements(
 }
 
 /**
- * The drawn table with its removed cells gone, by the engine's rules: a direct column's grid
- * column goes with no width given to anyone; every other removed cell's width goes to its
- * neighbour (the engine accepts a cell deletion). The result is the same on every copy: the
+ * The drawn table with its removed cells gone, by the engine's rules: a removed cell's width goes
+ * to its neighbour (the engine accepts a cell deletion). The result is the same on every copy: the
  * engine is deterministic, and the ids it mints are replaced by compose's own.
  *
  * The engine's tracked column insertion lends half the neighbour's width to the new cells, with
@@ -538,10 +603,11 @@ function withRowPlacements(
 export function withoutRemovedCells(
   ctx: ComposeContext,
   table: OoxmlElement,
-  candidates: readonly RemovedCell[]
+  candidates: readonly RemovedCell[],
+  decision: string | undefined
 ): OoxmlElement {
   if (candidates.length === 0) return table;
-  const after = withoutCandidates(ctx, table, candidates);
+  const after = withoutCandidates(ctx, table, candidates, decision);
   ctx.removedColumns.push({ before: table, after, cells: candidates });
   return after;
 }
@@ -549,7 +615,8 @@ export function withoutRemovedCells(
 function withoutCandidates(
   ctx: ComposeContext,
   table: OoxmlElement,
-  candidates: readonly RemovedCell[]
+  candidates: readonly RemovedCell[],
+  decision: string | undefined
 ): OoxmlElement {
   const known = new Set<string>();
   nodeIdsIn(table, known);
@@ -563,19 +630,13 @@ function withoutCandidates(
       : table;
 
   // No width to give back, but the decision still joins the grid, as the engine does
-  if (removed.length === 0) return withJoinedGrid(ctx, drawn);
-  const ids = new Set(removed.map((r) => r.id));
-  const kept = keptCellProperties(ctx, drawn, ids);
-  let part = withStoryBlocks(ctx.story.part, [drawn]);
-  const direct = new Set(removed.filter((r) => r.how === 'direct').map((r) => r.id));
-  for (const gridColumnId of wholeDirectColumns(drawn, part.root, direct)) {
-    const result = applyTreeOp(part, { op: 'deleteTableColumn', tableId: drawn.id, gridColumnId });
-    if (result.ok) part = result.part;
+  if (removed.length === 0) {
+    return joinedBy(ctx, drawn, decision);
   }
 
-  const current = findNode(part, drawn.id);
-  if (!current || current.kind === 'textValue') return drawn;
-  const joined = withJoinedGrid(ctx, withCellsAccepted(ctx, current, removed));
+  const { kept, lent } = survivorsOf(ctx, drawn, removed);
+  const before = withLentWidths(drawn, lent, ctx.mint);
+  const joined = joinedBy(ctx, withCellsAccepted(ctx, before, removed), decision);
   const out = withComposeIds(ctx, withKeptCellProperties(joined, drawn, kept), known);
   return out.kind === 'textValue' ? drawn : out;
 }
@@ -596,13 +657,26 @@ function withCellsAccepted(
   };
   const byId = new Map(removed.map((r) => [r.id, r]));
   const sites: string[] = [];
+  const marker = (name: string, suggestion: string) =>
+    build(
+      ctx.mint(),
+      'generic',
+      name,
+      revisionAttributes(freshId(), ctx.attribution(suggestion)),
+      []
+    );
   const marked = withTableCells(current, (cell) => {
     const entry = byId.get(cell.id);
     if (!entry) return cell;
-    const attributes = revisionAttributes(freshId(), ctx.attribution(entry.suggestion));
-    const marker = build(ctx.mint(), 'generic', 'cellDel', attributes, []);
-    sites.push(marker.id);
-    return withCellMarker(cell, marker, ctx.mint);
+
+    // A column's own cell is inserted, as the engine holds it before the reject: the width it
+    // gives back was lent, so a record that holds the width the cell before it showed follows
+    const inserted = entry.inserted
+      ? withCellMarker(cell, marker('cellIns', entry.suggestion), ctx.mint)
+      : cell;
+    const deleted = marker('cellDel', entry.suggestion);
+    sites.push(deleted.id);
+    return withCellMarker(inserted, deleted, ctx.mint);
   });
   if (sites.length === 0) return marked;
   const scratch = withStoryBlocks(ctx.story.part, [marked]);
@@ -613,6 +687,60 @@ function withCellsAccepted(
   // cell drawn that a decision removed
   if (found && found.kind !== 'textValue') return found;
   return withoutCells(current, new Set(byId.keys()));
+}
+
+/**
+ * The table with each cell of `lent` at the width it lent, as the engine holds it. A change record
+ * whose original holds the width the cell showed holds the lent width too, as the engine's record
+ * taken over the lent cell does: the decision then gives the removed width back to both.
+ */
+function withLentWidths(
+  table: OoxmlElement,
+  lent: ReadonlyMap<string, OoxmlElement>,
+  mint: () => string
+): OoxmlElement {
+  if (lent.size === 0) {
+    return table;
+  }
+
+  return withTableCells(table, (cell) => {
+    const width = lent.get(cell.id);
+    const tcPr = childNamed(cell, 'tcPr');
+    const shown = tcPr && childNamed(tcPr, 'tcW');
+    if (!width || !tcPr || !shown) {
+      return cell;
+    }
+
+    const sameWidth = (node: OoxmlElement) =>
+      ['w', 'type'].every((name) => attributeOf(node, name) === attributeOf(shown, name));
+    const lend = (props: OoxmlElement): OoxmlElement =>
+      withChildren(
+        props,
+        props.children.map((c) => {
+          if (c.kind === 'textValue') {
+            return c;
+          }
+
+          if (isWml(c, 'tcW') && sameWidth(c)) {
+            return withId(width, mint());
+          }
+
+          const original = isWml(c, 'tcPrChange') ? childNamed(c, 'tcPr') : undefined;
+          if (!original) {
+            return c;
+          }
+
+          return withChildren(
+            c,
+            c.children.map((o) => (o === original ? lend(original) : o))
+          );
+        })
+      );
+    return withChildren(
+      cell,
+      cell.children.map((c) => (c === tcPr ? lend(tcPr) : c))
+    );
+  });
 }
 
 /** The table with the `w:tcPr` that `drawn` gave each cell of `kept` put back. */

@@ -11,6 +11,7 @@ import {
   type OoxmlPackage,
 } from '../../../../store/package/ooxml-package.ts';
 import { serializeOoxmlPart } from '../../../../store/package/ooxml-tree.ts';
+import type { OrderedLocalRoom } from '../../client/local-room.ts';
 import { openOrderedWordFile } from '../../client/open.ts';
 import { composeOrderedPackage } from '../../compose/package.ts';
 import type { OrderedDocument } from '../../model/types.ts';
@@ -20,6 +21,7 @@ import {
   localRoom,
   ORGANISER,
   PARTY,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -60,10 +62,17 @@ export async function alone(
   }
 }
 
-/** The room's document saved as a Word file and read again: a refused read fails the test. */
-export function roomFile(doc: OrderedDocument, file: Uint8Array): OoxmlPackage {
+/**
+ * The room's document (or `doc`, a copy of it) saved as a Word file with the pictures the room's
+ * storage holds, and read again: a refused read fails the test.
+ */
+export function exportedRoom(
+  room: OrderedLocalRoom,
+  file: Uint8Array,
+  doc: OrderedDocument = room.room.document
+): OoxmlPackage {
   const { base } = openOrderedWordFile(file, { file: 1 });
-  const bytes = writeOoxmlPackage(composeOrderedPackage(doc, base));
+  const bytes = writeOoxmlPackage(composeOrderedPackage(doc, base, roomMedia(room)));
   const read = readOoxmlPackage(bytes, {});
   if (!read.ok) throw new Error(`the saved file does not open: ${read.reason}`);
   return read.package;
@@ -157,7 +166,7 @@ export async function sameAsAlone(
   const editorAlone = await alone(file, 'Ana', mode, (editor) => {
     for (const step of steps) step(editor);
   });
-  const saved = roomFile(room.room.document, file);
+  const saved = exportedRoom(room, file);
   expect(storyAsRead(saved, part)).toBe(storyAsRead(editorAlone, part));
   return { room, people: [person, other] };
 }

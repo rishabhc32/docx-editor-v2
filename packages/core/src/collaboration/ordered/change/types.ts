@@ -148,6 +148,11 @@ export interface OrderedInsertChange extends OrderedEditBase {
   readonly kind: 'insert';
   readonly place: OrderedChangePlace;
   readonly text: string;
+  /**
+   * The open item of the inline control the caret is in: at its edge the text goes in it, as
+   * the keyboard types on in a control (the engine's `inside`); other text goes beside it.
+   */
+  readonly inside?: OrderedChangeAddress;
 }
 
 /** Delete the units from `from` up to, not including, `to`. @public */
@@ -351,7 +356,8 @@ export interface OrderedRetractChange extends OrderedChangeBase {
   /**
    * Earlier changes of the sender (its own namespace) whose edits of the sender's own pending
    * words are taken back exactly, as the editor's undo of them: the words they took back show
-   * again, the words they typed into those suggestions go, and their formats come off.
+   * again, the words they typed into those suggestions go, and their formats come off. Never
+   * a change made before the room's file (`other-file`).
    */
   readonly undo?: readonly string[];
 }
@@ -362,7 +368,8 @@ export interface OrderedRetractChange extends OrderedChangeBase {
  * `accepted` (made again). Addresses never change, so each unit, mark and record shows exactly
  * as it did: typed text goes, deleted text and another person's struck suggestion show again,
  * Enter joins back, a join splits again, a format goes off. Only the sender's own direct
- * suggestions; never a decided one. A party never sends it.
+ * suggestions; never a decided one, nor one made before the room's file (`other-file`). A party
+ * never sends it.
  *
  * @public
  */
@@ -388,7 +395,8 @@ export interface OrderedCommentChange extends OrderedChangeBase {
 
 /**
  * A reply with `text` to the thread of comment `comment` (its `w:id`). A reply answers the
- * thread's first comment, as Word's threads are flat, and its range sits beside that comment's.
+ * thread's first comment, as Word's threads are flat, and its range sits on that comment's,
+ * after the thread's earlier replies.
  *
  * @public
  */

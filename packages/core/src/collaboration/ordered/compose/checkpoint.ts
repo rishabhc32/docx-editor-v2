@@ -1,34 +1,12 @@
-// Writes a room checkpoint (design D14).
+// Writes a room checkpoint (design D14): the item list as data (version 6).
 
 import type { OoxmlPackage } from '../../../store/package/ooxml-package.ts';
-import { partNameKey } from '../../../store/package/opc-names.ts';
-import { textboxFallbackExportPackage } from '../../../store/package/textbox-fallback-export.ts';
-import { orderedStoryParts } from '../load/load.ts';
-import {
-  CHECKPOINT_MANIFEST,
-  checkpointManifestBytes,
-  type CheckpointPerson,
-} from '../model/checkpoint.ts';
-import {
-  changeRecordsOf,
-  takenProperties,
-  type CheckpointSuggestion,
-  type CheckpointTakeover,
-  type CheckpointTakeovers,
-} from '../model/checkpoint-takeovers.ts';
-import { partReferences, referencedMediaType } from '../model/file-media.ts';
-import type { OrderedPerson } from '../model/person.ts';
+import { wordBaseOf } from '../model/checkpoint.ts';
+import { fileMediaAt, partReferences } from '../model/file-media.ts';
 import type { OrderedFileMedia, OrderedMediaReference } from '../model/resources.ts';
-import { revisionIdsOf } from '../model/revision-ids.ts';
-import type { OrderedAttribution, OrderedDocument } from '../model/types.ts';
-import { attributeOf, eachElement } from '../ooxml-nodes.ts';
-import {
-  composedWithoutMedia,
-  orderedMediaOf,
-  writeComposedEntries,
-  type OrderedPackageWriteOptions,
-  type OrderedPartTakeovers,
-} from './package.ts';
+import { snapshotJsonBytes } from '../model/snapshot-write.ts';
+import type { OrderedDocument } from '../model/types.ts';
+import { withFileMediaPlaces } from './file-media.ts';
 
 /** A media part of a package, as a checkpoint names it, with its bytes. @public */
 export interface OrderedPackageMedia extends OrderedMediaReference {
@@ -42,7 +20,8 @@ export interface OrderedPackageMedia extends OrderedMediaReference {
  * part the package root relates), an ink part (the package reader reads it as XML), and a type
  * the room does not store. The bytes are not checked: a file's own pictures are kept as they
  * are. A host stores each one under its SHA-256 once, when a room is made from the Word file,
- * before it writes the first checkpoint. A package opened from a checkpoint holds none of them.
+ * before it writes the first checkpoint. Neither a package opened from a checkpoint nor the room's
+ * base (`OrderedWordFile.wordBase`) holds any of them.
  *
  * @public
  */
@@ -59,184 +38,78 @@ export function orderedPackageMedia(pkg: OoxmlPackage): OrderedPackageMedia[] {
   return out;
 }
 
+/** How {@link writeOrderedCheckpoint} writes a checkpoint. @public */
+export interface OrderedCheckpointWriteOptions {
+  /** Takes the bytes of the checkpoint, all at once. */
+  readonly write: (bytes: Uint8Array) => Promise<void>;
+  /**
+   * The room's last order number, which the checkpoint holds: the room's log after it starts at
+   * 1 again. Default 0, as for a room's first file, which no change came before.
+   */
+  readonly order?: number;
+}
+
 /**
- * The whole document as a room checkpoint, handed to `options.write` front to back: the parts
- * of the Word file that {@link writeOrderedPackage} writes for the same document (with its
- * comments: a checkpoint is the room's own file), in the same order, without the media parts
- * that {@link orderedPackageMedia} lists (the file's own, and those a change added), and a
- * manifest part that names each of them by reference (part name, SHA-256, content type, size),
- * with the person of each pending room item by the revision `w:id`s of its marks and of each
- * room comment by its `w:id`. The content types and the relationships stay as they are. The
- * room's storage holds the media bytes: `options.media` is read only for media a change added
- * that stays inside (an ink part), never for a picture. Word does not open a checkpoint;
- * {@link openOrderedCheckpoint} does.
+ * The whole document as a room checkpoint, handed to `options.write`: the room's item list as
+ * data (every stored field of the document, as JSON text), whose Word XML names the parts of
+ * `base`. Its header names the room's base of `base` (SHA-256 and size,
+ * `OrderedWordFile.wordBase`): the Word file the room was first opened from without these media,
+ * which the checkpoint does not hold. A host stores the base by its SHA-256 and keeps it while any
+ * checkpoint names it. The checkpoint names the base's media of a type the room stores by
+ * reference (part name, SHA-256, content type, size, place), and the room's storage holds the
+ * bytes, as it holds those of media a change added. Word does not open a checkpoint;
+ * {@link openOrderedCheckpoint} does, with its base, to the same document. A room's close writes
+ * one with {@link closeOrderedRoom}, which cleans the room first. A host may compress the file for
+ * storage; the engine reads and writes it as it is.
  *
- * @throws OrderedRefusal as `writeOrderedPackage` does.
+ * @param base - The base package of an engine open of the room's file (`OrderedWordFile.base`).
+ * @throws OrderedRefusal `too-many-items` when the checkpoint is past the engine's limit of one
+ *   part (64 MiB), which no open reads. Nothing is written: the host keeps its last checkpoint
+ *   and the room's log.
+ * @throws RangeError when `options.order` is not a whole number from 0, or when `base` is not the
+ *   base package of an engine open.
  * @public
  */
 export async function writeOrderedCheckpoint(
   doc: OrderedDocument,
   base: OoxmlPackage,
-  options: OrderedPackageWriteOptions
+  options: OrderedCheckpointWriteOptions
 ): Promise<void> {
-  const { pkg, media, takeovers } = composedWithoutMedia(doc, base);
-  const written = writtenRevisionIds(pkg);
-  const referenceOf = partReferences(pkg);
-  const references: OrderedFileMedia[] = [];
-  await writeComposedEntries(
-    pkg,
-    async (name, data, entry) => {
-      const held = media.get(partNameKey(name));
-      const reference = held === undefined ? referenceOf(name, data) : heldReference(held);
-      if (reference !== null) {
-        references.push({ ...reference, part: name, entry });
-        return null;
-      }
-
-      return held === undefined ? data : orderedMediaOf(held, options.media);
-    },
-    options.write,
-    () => [
-      CHECKPOINT_MANIFEST,
-      checkpointManifestBytes(
-        references,
-        checkpointPersons(doc, written),
-        checkpointTakeovers(doc, pkg, takeovers, written)
-      ),
-    ]
-  );
+  await options.write(orderedCheckpointBytes(doc, base, options.order ?? 0));
 }
 
-/**
- * The person of each pending room item, with the revision `w:id`s the composed stories write for
- * its marks, and of each room comment, with its `w:id`: a load of the checkpoint reads each mark's
- * and each comment's person back by its `w:id`.
- */
-function checkpointPersons(doc: OrderedDocument, written: ReadonlySet<string>): CheckpointPerson[] {
-  const byPerson = new Map<string, PersonEntry>();
-  const named = new Set<string>();
-  for (const suggestion of doc.suggestions.values()) {
-    const person = suggestion.attribution.person;
-    if (person === null || suggestion.status !== 'pending') {
-      continue;
-    }
-
-    // An id names one person: two suggestions share one only when two minted ids meet
-    for (const id of revisionIdsOf(doc, suggestion.id)) {
-      if (written.has(id) && !named.has(id)) {
-        named.add(id);
-        personEntry(byPerson, person).revisions.push(id);
-      }
-    }
-  }
-
-  for (const comment of doc.comments.values()) {
-    if (comment.person !== null) {
-      personEntry(byPerson, comment.person).comments.push(comment.id);
-    }
-  }
-
-  return [...byPerson.values()];
-}
-
-/**
- * The records each change record of the composed stories holds by takeover, by where the file
- * writes it (a model address holds the file number), and the suggestions they were taken from,
- * each with the `w:id`s the file writes for its own marks.
- */
-function checkpointTakeovers(
+/** The bytes of `writeOrderedCheckpoint`, at once: a checkpoint holds no media bytes. */
+export function orderedCheckpointBytes(
   doc: OrderedDocument,
-  pkg: OoxmlPackage,
-  held: OrderedPartTakeovers,
-  written: ReadonlySet<string>
-): CheckpointTakeovers {
-  const takeovers: CheckpointTakeover[] = [];
-  const suggestions: CheckpointSuggestion[] = [];
-  if (![...held.values()].some((records) => records.size > 0)) {
-    return { takeovers, suggestions };
+  base: OoxmlPackage,
+  order: number
+): Uint8Array {
+  if (!Number.isSafeInteger(order) || order < 0) {
+    throw new RangeError('A checkpoint needs an order number from 0.');
   }
 
-  const listed = new Map<string, number>();
-  const indexOf = (id: string, attribution: OrderedAttribution): number => {
-    let k = listed.get(id);
-    if (k === undefined) {
-      k = suggestions.length;
-      listed.set(id, k);
-      const revisions = [...revisionIdsOf(doc, id)].filter((r) => written.has(r));
-      suggestions.push({ attribution, revisions });
+  return snapshotJsonBytes(doc, base, fileMediaOf(doc, base), order, wordBaseOf(base));
+}
+
+/**
+ * The base's media of a type the room stores, by reference, each at its place among the base's
+ * entries: the file's own that the package holds no bytes for (from a checkpoint), and those whose
+ * bytes it holds (from a Word file), which the host stored when it made the room.
+ */
+function fileMediaOf(doc: OrderedDocument, base: OoxmlPackage): OrderedFileMedia[] {
+  const pkg = withFileMediaPlaces(base, doc);
+  const referenceOf = partReferences(pkg);
+  const media: OrderedFileMedia[] = [];
+  let entry = 0;
+  for (const [name, data] of pkg.partBytes) {
+    const reference = fileMediaAt(doc, name) ?? referenceOf(name, data);
+    if (reference !== null) {
+      const { part, contentType, sha256, size } = reference;
+      media.push({ part, contentType, sha256, size, entry });
     }
 
-    return k;
-  };
-
-  // As a load reads the file: with each text box's legacy copy in step
-  for (const [part, story] of orderedStoryParts(textboxFallbackExportPackage(pkg))) {
-    const records = held.get(part);
-    if (records === undefined || records.size === 0) {
-      continue;
-    }
-
-    for (const { element, id, occurrence } of changeRecordsOf(story)) {
-      const found = records.get(element.id);
-      if (found === undefined) {
-        continue;
-      }
-
-      const taken = found.taken.flatMap(({ replaced, after }) => {
-        const suggestion = doc.suggestions.get(replaced);
-        if (suggestion === undefined) {
-          return [];
-        }
-
-        return [
-          {
-            suggestion: indexOf(replaced, suggestion.attribution),
-            properties: takenProperties(found.record, after),
-          },
-        ];
-      });
-      takeovers.push({ part, record: element.localName, id, occurrence, taken });
-    }
+    entry += 1;
   }
 
-  return { takeovers, suggestions };
-}
-
-/** A person's entry in the manifest while it is built. */
-interface PersonEntry {
-  readonly person: OrderedPerson;
-  readonly revisions: string[];
-  readonly comments: string[];
-}
-
-/** The entry of `person` in `byPerson`, made at its first use. */
-function personEntry(byPerson: Map<string, PersonEntry>, person: OrderedPerson): PersonEntry {
-  const key = JSON.stringify([person.id, person.name, person.org]);
-  let entry = byPerson.get(key);
-  if (entry === undefined) {
-    entry = { person, revisions: [], comments: [] };
-    byPerson.set(key, entry);
-  }
-
-  return entry;
-}
-
-/** The `w:id` of every revision mark in a package's stories. */
-function writtenRevisionIds(pkg: OoxmlPackage): Set<string> {
-  const ids = new Set<string>();
-  for (const part of orderedStoryParts(pkg).values()) {
-    eachElement(part.root, (element) => {
-      const id = attributeOf(element, 'id');
-      if (id !== undefined && attributeOf(element, 'author') !== undefined) {
-        ids.add(id);
-      }
-    });
-  }
-
-  return ids;
-}
-
-/** Media the composed document holds by hash, or null when a checkpoint keeps it (an ink part). */
-function heldReference(media: OrderedMediaReference): OrderedMediaReference | null {
-  return referencedMediaType(media.contentType) === null ? null : media;
+  return media;
 }

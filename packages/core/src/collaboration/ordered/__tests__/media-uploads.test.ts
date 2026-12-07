@@ -22,6 +22,7 @@ import type { OrderedServerMessage } from '../protocol/messages.ts';
 import { APPLY_FILE } from './change-apply-fixture.ts';
 import { RED_PNG } from './word-fixtures.ts';
 import { testPerson } from './test-persons.ts';
+import { firstRoomFile } from './word-bases.ts';
 
 const LOCATION = '/ordered/room-1/blobs/';
 const LOGIN = {
@@ -38,8 +39,10 @@ const png = (seed: number) => new Uint8Array([...RED_PNG, seed]);
 const blobOf = (bytes: Uint8Array) =>
   ({ sha256: orderedBlobHash(bytes), contentType: 'image/png', bytes }) as const;
 
-const localRoom = () =>
-  new OrderedLocalRoom({ room: 'room-1', wordFile: APPLY_FILE, file: 1, code: 'test-code' });
+const localRoom = () => {
+  const { roomFile, wordBase } = firstRoomFile(APPLY_FILE);
+  return new OrderedLocalRoom({ room: 'room-1', roomFile, wordBase, file: 1, code: 'test-code' });
+};
 
 /** Timers the test runs itself. */
 function timers() {

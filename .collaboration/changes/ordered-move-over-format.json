@@ -1,0 +1,10 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A move of words under a pending format record applied. The copy took the words' face as it showed, with no record, so the format stayed on the copy after its reject, and the format's own card could not be decided while the move was pending.",
+  "after": "The move is refused as `move-of-suggestion`, as a move of words another suggestion inserted or struck is. Once the format is decided, the move applies.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no stored log holds such a move and no room needs a migration.",
+  "tests": ["packages/core/src/collaboration/ordered/__tests__/move-over-format.test.ts"],
+  "changeset": "ordered-move-over-format",
+  "migration": null
+}

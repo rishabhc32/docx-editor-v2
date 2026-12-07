@@ -1,0 +1,16 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A person's revision inside another of their own pending revisions was on a card of its own: words typed or struck in the text box of an object they inserted, struck or moved, and a format or property record on words or in a text box their move took away. The engine decides such a revision with the one around it, so in the saved Word file neither card could be accepted or rejected alone, in the room or in the editor alone. The organiser's suggestion of these shapes inside or around a party's pending revision was accepted on a card of its own, with the same result.",
+  "after": "The person's revision joins the card of the revision around it, live and in a file the room reopens, so one decision accepts or rejects both. The organiser's suggestion that the engine would decide with a party's pending revision on another card is refused as nested, in either order, as a party's already is. The organiser's direct edit is still allowed.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. Cards are derived from the document on each read and are not stored, so a log that an earlier build accepted opens with the joined cards. Only the policy verdict of the organiser's suggestion changes: a replay applies a log's changes without judging them again, so a log that an earlier build accepted opens as before.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/nested-revision-cards.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-nested-revision-cards.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/text-box-of-struck-object.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/text-boxes.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-text-boxes.test.ts"
+  ],
+  "changeset": "ordered-nested-revision-cards",
+  "migration": null
+}

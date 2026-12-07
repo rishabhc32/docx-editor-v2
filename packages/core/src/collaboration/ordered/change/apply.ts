@@ -5,28 +5,38 @@ import { orderedViewParagraph } from '../compose/compose.ts';
 import type { OrderedEditContext, OrderedReplacedFormat } from '../edits/context.ts';
 import { runOrderedEdit, type OrderedEdit, type OrderedEditOutcome } from '../edits/apply.ts';
 import { replyToComment, resolveComment } from '../edits/comments.ts';
+import { refuseMarkedEmptyFields } from '../edits/fields.ts';
 import { orderedPlaceAt, shownItemAt, type OrderedPlace } from '../edits/places.ts';
 import { retractSuggestion, undoOwnEdits } from '../edits/retract.ts';
 import { revertDirect } from '../edits/revert.ts';
 import { isHidden, itemAt, madeBy, storyNamed } from '../model/document.ts';
-import { makerOf, personAttribution, type OrderedMaker } from '../model/person.ts';
+import {
+  makerOf,
+  personAttribution,
+  type OrderedMaker,
+  type OrderedPerson,
+} from '../model/person.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
+import { recordUndo } from '../model/undo-record.ts';
 import {
   isUnit,
   type OrderedDocument,
   type OrderedItem,
   type OrderedStory,
 } from '../model/types.ts';
+import { fillsMovedPrompt } from '../room/over-prompt.ts';
 import type { OrderedApplyContext } from '../room/room.ts';
 import { applyDecision } from './apply-decide.ts';
+import { parseOrderedChangeId } from './ids.ts';
 import { placeOfChange } from './change-place.ts';
-import { settleRemovedColumns } from './settle-columns.ts';
-import { settleHiddenNotes } from './settle-notes.ts';
+import { leavesLooseWords, settleLooseWords } from './settle-paragraphs.ts';
 import { settleEmptiedControls } from './settle-emptied.ts';
 import { settleNamedPrompts } from './settle-named-prompts.ts';
+import { settleHiddenNotes } from './settle-notes.ts';
 import { settlePromptMarks } from './settle-prompts.ts';
 import { formatWrite, paragraphOps } from './apply-properties.ts';
 import { orderedKindSpecOf } from './kinds/registry.ts';
+import { orderedChangeTargets } from './targets.ts';
 import { tableOpToken } from './table-op.ts';
 import {
   isOrderedCoreEditChange,
@@ -103,8 +113,10 @@ function editsOf(
   change: OrderedCoreEditChange
 ): OrderedEdit[] {
   switch (change.kind) {
-    case 'insert':
-      return [{ kind: 'insert', at: placeOfChange(change.place), text: change.text }];
+    case 'insert': {
+      const inside = change.inside === undefined ? {} : { inside: change.inside };
+      return [{ kind: 'insert', at: placeOfChange(change.place), text: change.text, ...inside }];
+    }
     case 'insert-tab':
       return [{ kind: 'insertBreak', at: placeOfChange(change.place), break: 'tab' }];
     case 'insert-break':
@@ -304,7 +316,16 @@ export function applyOrderedChange(
   ctx: OrderedApplyContext
 ): OrderedChangeOutcome {
   if (doc.undo === null) throw new Error('A change applies inside an undo record.');
+
+  const parsed = parseOrderedChangeId(change.id);
+  if (parsed !== null) {
+    noteSender(doc, parsed.namespace, parsed.counter, ctx.person);
+  }
+
   const done = applyChange(doc, change, ctx);
+
+  // A suggestion's mark on a simple field with no result has no place in the Word file
+  refuseMarkedEmptyFields(doc, done.suggestions);
 
   // A control a decision emptied shows its prompt as units, so typing can replace it
   settleEmptiedControls(doc, ctx);
@@ -319,6 +340,37 @@ export function applyOrderedChange(
 }
 
 /**
+ * The person of a change's namespace, whom the typer read names, and the namespace's highest
+ * counter (design D14). Inside the undo record: a change the room refuses is in no log, so its
+ * take-back lowers the counter again and every copy holds the same one.
+ */
+function noteSender(
+  doc: OrderedDocument,
+  namespace: string,
+  counter: number,
+  person: OrderedPerson
+): void {
+  if (!doc.namespaces.has(namespace)) {
+    doc.namespaces.set(namespace, person);
+    recordUndo(doc, () => doc.namespaces.delete(namespace));
+  }
+
+  const last = doc.lastCounters.get(namespace);
+  if (last !== undefined && last >= counter) {
+    return;
+  }
+
+  doc.lastCounters.set(namespace, counter);
+  recordUndo(doc, () => {
+    if (last === undefined) {
+      doc.lastCounters.delete(namespace);
+    } else {
+      doc.lastCounters.set(namespace, last);
+    }
+  });
+}
+
+/**
  * A change as the model's own operations: an edit as `OrderedEdit`s with one id minter, a
  * take-back as `retractSuggestion`, a decision as status changes, a comment as a comment write.
  */
@@ -329,10 +381,7 @@ function applyChange(
 ): OrderedChangeOutcome {
   switch (change.kind) {
     case 'decide': {
-      const decided = applyDecision(doc, change);
-      settleRemovedColumns(doc, decided, ctx.ids);
-      settleHiddenNotes(doc, decided);
-      return { suggestions: decided, replaced: [] };
+      return { suggestions: applyDecision(doc, change, ctx.ids), replaced: [] };
     }
     case 'retract': {
       for (const id of change.suggestions) {
@@ -340,11 +389,22 @@ function applyChange(
       }
 
       const undone = undoOwnEdits(doc, change.undo ?? []);
-      return { suggestions: [...new Set([...change.suggestions, ...undone])], replaced: [] };
+      const suggestions = [...new Set([...change.suggestions, ...undone])];
+      // A note whose reference went goes whole, with another person's words in it, as a reject
+      // takes it; else they stay shown and settle into the next note
+      settleHiddenNotes(doc, suggestions);
+      settleLooseWords(doc, suggestions);
+      return { suggestions, replaced: [] };
     }
     case 'revert':
       for (const id of change.suggestions) {
         revertDirect(doc, id, makerOf(ctx.person), change.status);
+      }
+
+      // Its redo must show every unit where it was, so words it would leave with no paragraph
+      // are not moved: it has no exact inverse until they are decided or taken back
+      if (leavesLooseWords(doc, change.suggestions)) {
+        throw new OrderedRefusal('no-inverse', 'others-words');
       }
 
       return { suggestions: change.suggestions, replaced: [] };
@@ -373,6 +433,7 @@ function applyChange(
     default: {
       const story = storyNamed(doc, change.part);
       checkInto(doc, change, makerOf(ctx.person));
+      refuseFillOverMove(doc, change);
       const context = editContext(doc, change, ctx);
 
       // A kind a group added applies through its spec, in the same record
@@ -389,6 +450,20 @@ function applyChange(
 
       return applyCoreEdits(doc, story, change, context);
     }
+  }
+}
+
+/**
+ * Content in place of a control's shown prompt that holds part of a pending move is refused, by
+ * anyone, as the engine refuses it (`fillsMovedPrompt`): deciding the move first lets it in.
+ */
+function refuseFillOverMove(doc: OrderedDocument, change: OrderedEditChange): void {
+  const targets = orderedChangeTargets(doc, change);
+  if (targets.ok && fillsMovedPrompt(doc, change, targets.touched)) {
+    throw new OrderedRefusal(
+      'engine-refused',
+      'content in place of a prompt that holds part of a pending move: unsupported'
+    );
   }
 }
 

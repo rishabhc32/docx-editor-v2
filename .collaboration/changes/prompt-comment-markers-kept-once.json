@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A suggestion that replaced a control's prompt kept the prompt's comment markers and bookmarks in the body beside the new content, and the glossary block that kept the prompt held a copy of them too, so a reject or a reopen showed each mark twice in the editor alone, and the room's file held another person's comment markers in its glossary. The suggestions-only policy allowed a party's value or typing over a prompt in which another person's comment started or ended between two units: a reject then showed the prompt with that comment's markers past it, so the comment covered other words for good.",
+  "after": "The glossary block keeps the prompt without the marks the body keeps (promptToRetain), so each mark stays once. The room refuses such a party fill as nested before it applies (othersOnPrompt). A marker at the prompt's edge, and the party's own comment, pass; the organiser's edits are not judged by this rule.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format and the checkpoint format do not change. A prompt that holds such marks gets a new glossary block name, from its content without them; a file written before names its block on the control, and that name stays. The room refuses more party changes; a client already takes back every change the room refuses by id. A log replays without the policy, so a room whose log holds such a change still opens. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/editor/__tests__/suggesting-control-prompt-marks.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-prompt-comments.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-controls-prompt-others.test.ts"
+  ],
+  "changeset": "prompt-comment-markers-kept-once",
+  "migration": null
+}

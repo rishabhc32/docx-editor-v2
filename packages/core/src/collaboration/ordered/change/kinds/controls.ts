@@ -153,7 +153,8 @@ export interface OrderedControlPropertyChange extends OrderedEditBase {
 
 /**
  * A gallery control's content replaced by the glossary block of this name (Word's building
- * block gallery). A direct edit only: the block is read from the room's Word file.
+ * block gallery). A direct edit only: the block is read from the room's base, the Word file the
+ * room is made from.
  *
  * @public
  */

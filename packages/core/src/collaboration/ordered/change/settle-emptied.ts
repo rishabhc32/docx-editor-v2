@@ -7,6 +7,7 @@ import {
   withDecisionPrompt,
   withRestoredPrompt,
 } from '../../../store/store/content-control-prompt-restore.ts';
+import { recordStatesText } from '../../../store/store/tracked-content-control-value.ts';
 import { findContentControl } from '../../../store/store/tree-op-nodes.ts';
 import { build } from '../../../store/store/tree-op-tracked.ts';
 import { isBlockToken } from '../compose/blocks.ts';
@@ -15,13 +16,24 @@ import { ComposeContext } from '../compose/context.ts';
 import { controlContent } from '../compose/inline.ts';
 import { ownItems } from '../compose/paragraph.ts';
 import { withStoryBlocks } from '../compose/paragraph-ops.ts';
+import { withControlRecords } from '../compose/prompts.ts';
 import { containerPropertiesAfter } from '../compose/properties.ts';
 import { contextOf, withNewIds, type Ctx } from '../edits/context.ts';
 import { templateItems } from '../edits/templates.ts';
-import { isHidden, isSplitEdge, itemAt, statusOf, storyOfItem } from '../model/document.ts';
+import { RevisionReader } from '../load/state.ts';
+import {
+  controlInserter,
+  insertionTakenBack,
+  isHidden,
+  isSplitEdge,
+  itemAt,
+  statusOf,
+  storyOfItem,
+} from '../model/document.ts';
 import { insertItems, relabel, replaceItems } from '../model/mutations.ts';
 import { personAttribution } from '../model/person.ts';
 import {
+  isControl,
   recordDroppedMark,
   recordPromptMarkChange,
   promptlessControlsOf,
@@ -33,9 +45,16 @@ import {
   type OrderedItemAddress,
   type OrderedStory,
 } from '../model/types.ts';
+import { commentMarkerOf } from '../model/comments.ts';
 import { recordUndo } from '../model/undo-record.ts';
-import { isControlContent, isWml, withChildren, withId } from '../ooxml-nodes.ts';
-import { closeOf } from '../placement.ts';
+import {
+  isControlContent,
+  isParagraphProperties,
+  isWml,
+  withChildren,
+  withId,
+} from '../ooxml-nodes.ts';
+import { closeOf, closesContent } from '../placement.ts';
 import type { OrderedApplyContext } from '../room/room.ts';
 
 /**
@@ -53,14 +72,18 @@ interface Emptied {
   readonly edges: readonly OrderedItem[];
 }
 
-/** The units a control lost so far, and whether a decision took one of them away. */
+/**
+ * The units a control lost so far, whether a decision took one of them away, and whether units
+ * that filled it were taken back: they never were, but the control they filled is empty.
+ */
 interface Went {
   readonly units: OrderedItem[];
   decided: boolean;
+  takenBack: boolean;
 }
 
 /** A control a direct edit emptied, as it was before its prompt: given back if its words are. */
-interface PromptedByEdit {
+export interface PromptedByEdit {
   readonly node: OoxmlNode | null;
   readonly original: OoxmlNode | undefined;
   /** The block control's later paragraph marks the prompt dropped. */
@@ -69,10 +92,39 @@ interface PromptedByEdit {
   readonly went: readonly OrderedItem[];
   /** Another person's pending insertion the edit took off the control. */
   readonly untracked: Untracked | null;
+  /** The mark that shows the prompt: one of its marks when it has two or more paragraphs. */
+  readonly mark: OrderedItem;
 }
 
 /** Per document, the open items of controls a direct edit emptied, by what they were before. */
 const promptedByEdit = new WeakMap<OrderedDocument, Map<OrderedItem, PromptedByEdit>>();
+
+/** The controls direct edits emptied, by their open items, as a checkpoint saves them. */
+export function emptiedControlsOf(doc: OrderedDocument): ReadonlyMap<OrderedItem, PromptedByEdit> {
+  return promptedByEdit.get(doc) ?? new Map();
+}
+
+/** Give back the controls direct edits emptied, as a checkpoint saved them. */
+export function restoreEmptiedControls(
+  doc: OrderedDocument,
+  emptied: ReadonlyMap<OrderedItem, PromptedByEdit>
+): void {
+  promptedByEdit.set(doc, new Map(emptied));
+}
+
+/**
+ * Forget the controls direct edits emptied, at a close: the room refuses an undo or a revert of
+ * an edit made before its file, so none of them is given back again.
+ */
+export function forgetEmptiedControls(doc: OrderedDocument): void {
+  const emptied = promptedByEdit.get(doc);
+  if (emptied === undefined || emptied.size === 0) {
+    return;
+  }
+
+  promptedByEdit.delete(doc);
+  recordUndo(doc, () => promptedByEdit.set(doc, emptied));
+}
 
 function promptedOf(doc: OrderedDocument): Map<OrderedItem, PromptedByEdit> {
   let found = promptedByEdit.get(doc);
@@ -96,9 +148,10 @@ export function settleContext(
 
 /**
  * Give each control an edit or a decision emptied its prompt as units, and take the prompt of a
- * control a direct edit emptied away again when its words come back. Left as they were: a
- * control with another pending insertion or deletion on it, one that is another person's pending
- * insertion and a decision emptied, and a block control that holds a block of its own.
+ * control a direct edit emptied away again when its words come back. Another pending suggestion
+ * on the control or around it (a struck row, a new cell) does not keep the prompt away. Left as
+ * they were: a control that is a pending insertion with nothing else pending on it and that a
+ * decision emptied, and a block control that holds a block of its own.
  */
 export function settleEmptiedControls(doc: OrderedDocument, apply: OrderedApplyContext): void {
   unprompt(doc);
@@ -116,11 +169,6 @@ export function settleEmptiedControls(doc: OrderedDocument, apply: OrderedApplyC
       continue;
     }
 
-    const inserted = insertedPending(doc, open);
-    if (!inserted && pending(doc, open)) {
-      continue;
-    }
-
     let ctx = contexts.get(story);
     if (!ctx) {
       ctx = new ComposeContext(doc, story, {});
@@ -131,7 +179,7 @@ export function settleEmptiedControls(doc: OrderedDocument, apply: OrderedApplyC
       open.token === 'sdt' ? emptiedInline(ctx, story, open) : emptiedBlock(ctx, story, open);
 
     // A decision leaves another person's pending control as it was
-    if (!emptied || (inserted && emptied.decided)) {
+    if (!emptied || (emptied.decided && insertedPending(doc, open))) {
       continue;
     }
 
@@ -141,14 +189,9 @@ export function settleEmptiedControls(doc: OrderedDocument, apply: OrderedApplyC
   }
 }
 
-/**
- * Whether a pending suggestion inserted or struck the control, or a container around it. The
- * edge Enter put in to split a control carries the Enter's suggestion, which is no insertion of
- * the control.
- */
+/** Whether a pending suggestion inserted or struck the control, or a container around it. */
 export function pending(doc: OrderedDocument, open: OrderedItem): boolean {
-  const by = isSplitEdge(open) ? null : open.by;
-  const ids = [by, ...open.dels, ...open.within.by, ...open.within.dels];
+  const ids = [controlInserter(open), ...open.dels, ...open.within.by, ...open.within.dels];
   return ids.some((id) => id !== null && statusOf(doc, id) === 'pending');
 }
 
@@ -158,13 +201,17 @@ export function pending(doc: OrderedDocument, open: OrderedItem): boolean {
  * the person's `w:ins` around a control whose words the organiser deleted (`untrack`).
  */
 function insertedPending(doc: OrderedDocument, open: OrderedItem): boolean {
-  if (isSplitEdge(open) || open.by === null || statusOf(doc, open.by) !== 'pending') return false;
+  const by = controlInserter(open);
+  if (by === null || statusOf(doc, by) !== 'pending') {
+    return false;
+  }
+
   const others = [...open.dels, ...open.within.by, ...open.within.dels];
   return !others.some((id) => id !== null && statusOf(doc, id) === 'pending');
 }
 
 /** A pending insertion a direct edit took off a control: the suggestion, its units that went. */
-interface Untracked {
+export interface Untracked {
   readonly by: string;
   readonly units: readonly OrderedItem[];
 }
@@ -184,35 +231,54 @@ function relabelInserted(
 }
 
 /**
- * Take another person's pending insertion off a control a direct edit emptied: it is no longer a
- * suggestion, as the engine drops that person's `w:ins` around it. Taking the edit back gives the
- * insertion back (`unprompt`).
+ * Take another person's pending insertion off a control a direct edit emptied, and off the
+ * `prompt` it shows now: it is no longer a suggestion, as the engine drops that person's `w:ins`
+ * around it. Only an edit that took that person's words does: their own take-back leaves the
+ * insertion. Taking the edit back gives the insertion back (`unprompt`).
  */
 function untrack(
   doc: OrderedDocument,
   story: OrderedStory,
   open: OrderedItem,
-  went: readonly OrderedItem[]
+  went: readonly OrderedItem[],
+  prompt: readonly OrderedItem[]
 ): Untracked | null {
   const by = open.by;
-  if (by === null || !insertedPending(doc, open)) return null;
   const units = went.filter((item) => item.by === by);
-  relabelInserted(doc, story, open, units, null);
+  if (by === null || units.length === 0 || !insertedPending(doc, open)) {
+    return null;
+  }
+
+  relabelInserted(doc, story, open, [...units, ...prompt], null);
   return { by, units };
 }
 
 /**
  * Take one item of a control into `went` when it is a unit that went. False when it is a unit
- * that shows: the control is not empty. Units of a prompt that went for good are not the
- * control's words.
+ * that shows, or a control in it that shows (its value or its prompt), as the engine reads a
+ * nested control as content: the control is not empty. Units of a prompt that went for good are
+ * not the control's words, nor is a unit whose insertion was taken back: it never was.
  */
 function takeWent(ctx: ComposeContext, item: OrderedItem, went: Went): boolean {
-  if ((item.kind !== 'text' && item.kind !== 'atom') || item.prompt === true) {
+  if (item.prompt === true) {
+    return true;
+  }
+
+  if (isControl(item) && !isHidden(ctx.doc, item)) {
+    return false;
+  }
+
+  if (item.kind !== 'text' && item.kind !== 'atom') {
     return true;
   }
 
   if (!ctx.gone(item)) {
     return false;
+  }
+
+  if (insertionTakenBack(ctx.doc, item)) {
+    went.takenBack = true;
+    return true;
   }
 
   went.units.push(item);
@@ -225,14 +291,14 @@ function takeWent(ctx: ComposeContext, item: OrderedItem, went: Went): boolean {
 
 /**
  * An inline control whose units all went, as compose's `closeBox` finds it: its prompt's units go
- * right before its close item.
+ * before its close item (`promptPlace`).
  */
 function emptiedInline(
   ctx: ComposeContext,
   story: OrderedStory,
   open: OrderedItem
 ): Emptied | null {
-  const went: Went = { units: [], decided: false };
+  const went: Went = { units: [], decided: false, takenBack: false };
   for (let item = story.tree.next(open); item; item = story.tree.next(item)) {
     if (item.kind === 'close' && item.pair === open.pair) {
       // A part of a control Enter split ends at its edge; an Enter taken back leaves no edge
@@ -240,11 +306,11 @@ function emptiedInline(
         continue;
       }
 
-      if (went.units.length === 0) {
+      if (went.units.length === 0 && !went.takenBack) {
         return null;
       }
 
-      const after = story.tree.prev(item);
+      const after = promptPlace(ctx.doc, story, item);
       const mark = shownMarkFrom(ctx.doc, story, item);
       const edges = [open, item].filter(isSplitEdge);
       if (!after || !mark) {
@@ -265,20 +331,20 @@ function emptiedInline(
 
 /**
  * A block control whose units all went, as compose's `blockElement` finds it: its prompt's units
- * go right before its first paragraph's mark. The engine keeps one paragraph of an emptied
- * control, its first (`valueContent`), so the later ones go (`dropParagraphs`).
+ * go before its first paragraph's mark (`promptPlace`). The engine keeps one paragraph of an
+ * emptied control, its first (`valueContent`), so the later ones go (`dropParagraphs`).
  */
 function emptiedBlock(ctx: ComposeContext, story: OrderedStory, open: OrderedItem): Emptied | null {
-  const went: Went = { units: [], decided: false };
+  const went: Went = { units: [], decided: false, takenBack: false };
   const marks: OrderedItem[] = [];
   for (let item = story.tree.next(open); item; item = story.tree.next(item)) {
     if (item.kind === 'close' && item.pair === open.pair) {
       const [mark, ...dropped] = marks;
-      if (isSplitEdge(item) || went.units.length === 0 || !mark) {
+      if (isSplitEdge(item) || (went.units.length === 0 && !went.takenBack) || !mark) {
         return null;
       }
 
-      const after = story.tree.prev(mark);
+      const after = promptPlace(ctx.doc, story, mark);
       if (!after) {
         return null;
       }
@@ -308,6 +374,26 @@ function emptiedBlock(ctx: ComposeContext, story: OrderedStory, open: OrderedIte
   }
 
   return null;
+}
+
+/**
+ * The item a control's prompt goes right after, as the engine puts a value or a prompt in the
+ * control (`withValueRun`): before the range ends and comment anchors that close its content, so
+ * a range over the content covers it. `end` is an inline control's close item, or a block
+ * control's first paragraph mark. Items that show nowhere do not count: a move's range marker
+ * reached here has no moved word shown after it, so compose draws none (`emptyMoveEdges`).
+ */
+export function promptPlace(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  end: OrderedItem
+): OrderedItem | null {
+  let at = story.tree.prev(end);
+  while (at && (isHidden(doc, at) || closesContent(at) || at.moveRange === true)) {
+    at = story.tree.prev(at);
+  }
+
+  return at;
 }
 
 /** The first paragraph mark at or after `item` that shows: the paragraph `item` is drawn in. */
@@ -343,47 +429,73 @@ export function shownMarkOf(
   return null;
 }
 
-/** A scratch part with a control's paragraph as compose draws it, and the glossary to read. */
+/**
+ * The paragraph marks that show a control: for an inline control the one after it, for a block
+ * control each of its marks that shows (a prompt can have two or more paragraphs).
+ */
+export function shownMarksOf(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  open: OrderedItem
+): OrderedItem[] {
+  if (open.token === 'sdt') {
+    const mark = shownMarkOf(doc, story, open);
+    return mark ? [mark] : [];
+  }
+
+  return [...ownItems(story.tree.items(story.tree.next(open)), open)].filter(
+    (item) => item.kind === 'mark' && !isHidden(doc, item)
+  );
+}
+
+/** A scratch part with a control's paragraphs as compose draws them, and the glossary to read. */
 interface ControlScratch {
   readonly scratch: OoxmlPart;
   readonly options: EditOptions;
 }
 
 /**
- * A scratch part that holds the paragraph of `mark` as compose draws it, inside the block
- * control when `open` is one, for the engine's prompt rules to run on; null when that paragraph
- * is not drawn.
+ * A scratch part that holds the paragraphs of `marks` as compose draws them, inside the block
+ * control when `open` is one, for the engine's prompt rules to run on; null when one of those
+ * paragraphs is not drawn.
  */
 export function controlScratch(
   doc: OrderedDocument,
   story: OrderedStory,
   open: OrderedItem,
   shell: OoxmlElement,
-  mark: OrderedItem
+  marks: readonly OrderedItem[]
 ): ControlScratch | null {
-  const index = story.tree.before(mark).marks;
-  const paragraph = composeOrderedParagraph(doc, story.name, index);
-  if (!paragraph || paragraph.view.mark !== mark) {
-    return null;
+  const paragraphs: OoxmlNode[] = [];
+  for (const mark of marks) {
+    const paragraph = composeOrderedParagraph(doc, story.name, story.tree.before(mark).marks);
+    if (!paragraph || paragraph.view.mark !== mark) {
+      return null;
+    }
+
+    paragraphs.push(paragraph.node);
   }
 
-  let block: OoxmlNode = paragraph.node;
+  let blocks: OoxmlNode[] = paragraphs;
   if (open.token === 'sdtBlock') {
     const ctx = new ComposeContext(doc, story, {});
     const original = doc.originals.get(shell.id);
     const props = containerPropertiesAfter(ctx, open, shell.children);
-    block = withChildren(shell, [...props, controlContent(ctx, original, [paragraph.node])]);
+    blocks = [withChildren(shell, [...props, controlContent(ctx, original, paragraphs)])];
   }
 
   return {
-    scratch: withStoryBlocks(story.part, [block]),
+    scratch: withStoryBlocks(story.part, blocks),
     options: { placeholderBlocks: (name: string) => doc.placeholders.get(name) },
   };
 }
 
 /**
  * The control as the engine's emptying edit or decision leaves it, drawn from its paragraph as
- * compose draws it, or null when it shows no prompt then.
+ * compose draws it, or null when it shows no prompt then. A decision reads its value record back
+ * from its prompt, as the engine does: a list or a date showing its prompt holds no value. A
+ * reject of typing over the prompt that did not state the record (the file's, beside its prompt)
+ * and a direct edit leave the record as it was.
  */
 function promptedControl(
   doc: OrderedDocument,
@@ -396,47 +508,135 @@ function promptedControl(
     return null;
   }
 
-  const drawn = controlScratch(doc, story, open, shell, emptied.mark);
+  const drawn = controlScratch(doc, story, open, shell, [emptied.mark]);
   if (!drawn) {
     return null;
   }
 
-  const restore = emptied.decided ? withDecisionPrompt : withRestoredPrompt;
-  const prompted = restore(drawn.scratch, shell.id, drawn.options);
+  // A decision shows Word's decision prompt and a direct edit the type's, as the engine's emptying
+  // edit; words their author took back, and none else, the decision's with no `w:sdtEndPr`, as the
+  // engine shows it after its author's own deletion (`withOwnEmptiedPrompts`)
+  const prompted =
+    emptied.decided || emptied.went.length === 0
+      ? withDecisionPrompt(drawn.scratch, shell.id, drawn.options, {
+          endProperties: emptied.decided,
+        })
+      : withRestoredPrompt(drawn.scratch, shell.id, drawn.options);
   if (prompted === drawn.scratch) {
     return null;
   }
 
-  return findContentControl(prompted, shell.id) ?? null;
+  // The words the decision took away, as `readValueBack` reads them: not those a direct edit took
+  const ctx = new ComposeContext(doc, story, {});
+  const decided = emptied.went.filter((unit) => ctx.decidedAway(unit));
+  const read =
+    emptied.decided && readsRecordBack(doc, shell, decided)
+      ? withControlRecords(prompted, [shell.id])
+      : prompted;
+  return findContentControl(read, shell.id) ?? null;
 }
 
-/** The runs of a block control's paragraphs, without their paragraph properties. */
-function paragraphRuns(blocks: readonly OoxmlNode[]): OoxmlNode[] {
+/**
+ * Whether a decision that took `went` away and showed the control's prompt again reads its value
+ * record back from the prompt, as the engine does: not for a reject of typing over the prompt,
+ * where no word that went was struck and they did not state the record (the file's, beside its
+ * prompt). A field's code is no text of the control, as the engine reads it.
+ */
+export function readsRecordBack(
+  doc: OrderedDocument,
+  shell: OoxmlElement,
+  went: readonly OrderedItem[]
+): boolean {
+  const words = went.filter((unit) => unit.kind === 'text' && unit.instr !== true);
+  const struck = went.some((unit) => unit.dels.some((id) => statusOf(doc, id) !== 'rejected'));
+  return struck || recordStatesText(shell, words.map((unit) => unit.text).join(''));
+}
+
+/** The children of a block control's paragraphs, each paragraph's apart. */
+function paragraphChildren(blocks: readonly OoxmlNode[]): (readonly OoxmlNode[])[] {
   return blocks.flatMap((child) =>
     child.kind !== 'textValue' && (child.kind === 'paragraph' || isWml(child, 'p'))
-      ? child.children.filter((run) => !isWml(run, 'pPr'))
+      ? [child.children]
       : []
   );
 }
 
-/** The units of the prompt in a prompted control's content, loaded as a paragraph would be. */
+/**
+ * Whether an item is a marker of a comment the document holds whose range had no marker of its
+ * kind, so the read noted this one (`noteCommentMarker`): a fold keeps it in the glossary only,
+ * with the prompt it ends in, and the engine restores the block whole. A marker of a comment the
+ * file does not hold is the file's content, and never comes back.
+ */
+function lackedMarker(doc: OrderedDocument, item: OrderedItem): boolean {
+  const found = commentMarkerOf(item.node);
+  const noted = found === null ? undefined : doc.commentRanges.get(found.id)?.[found.marker];
+  return (
+    found !== null &&
+    doc.comments.has(found.id) &&
+    noted?.space === item.space &&
+    noted.offset === item.offset
+  );
+}
+
+/**
+ * The units of the prompt in a prompted control's content, loaded as a paragraph would be, with
+ * the edges of the containers that hold them (a link on its words) and each control in it whole,
+ * as a load marks a prompt. A record the room wrote for a suggestion's role (a prompt the glossary
+ * kept with its records) is its suggestion's again, and so is an insertion or a deletion the block
+ * holds (a file's pending deletion in the prompt). A block prompt of two or more paragraphs holds
+ * each paragraph's mark but the last, marked as the prompt's as a load marks them: the control's
+ * shown mark ends its last paragraph (`givePrompt`).
+ */
 export function promptUnits(ctx: Ctx, control: OoxmlElement, open: OrderedItem): OrderedItem[] {
   const content = control.children.find(isControlContent);
-  if (!content || content.kind === 'textValue') return [];
-  const runs = open.token === 'sdt' ? content.children : paragraphRuns(content.children);
-  if (runs.length === 0) return [];
-  const paragraph = build(ctx.ids.node(), 'paragraph', 'p', [], runs);
-  return templateItems(ctx, paragraph, open.by ?? '')
-    .filter(isUnit)
-    .map(
-      (item): OrderedItem => ({
-        ...item,
-        by: null,
-        dels: [],
-        within: open.within,
-        prompt: true,
-      })
-    );
+  if (!content || content.kind === 'textValue') {
+    return [];
+  }
+
+  const paragraphs =
+    open.token === 'sdt' ? [content.children] : paragraphChildren(content.children);
+  if (paragraphs.every((children) => children.every(isParagraphProperties))) {
+    return [];
+  }
+
+  // Its units, the edges of the containers that hold them, each control in it whole, each
+  // paragraph's mark but the last, and a comment's marker its range lacks (`lackedMarker`),
+  // marked as a load marks a prompt (`markPrompt`): a control keeps its own items, and only its
+  // open item is the prompt's
+  const fixed = open.by ?? '';
+  const reader = RevisionReader.forPrompt(ctx.doc, fixed);
+  const out: OrderedItem[] = [];
+  for (const [k, children] of paragraphs.entries()) {
+    const paragraph = build(ctx.ids.node(), 'paragraph', 'p', [], children);
+    const last = k === paragraphs.length - 1;
+    let nested: string | undefined;
+    for (const item of templateItems(ctx, paragraph, reader)) {
+      const own = nested === undefined;
+      const edge = item.kind === 'open' || item.kind === 'close';
+      if (own && isControl(item)) {
+        nested = item.pair;
+      } else if (item.kind === 'close' && item.pair === nested) {
+        nested = undefined;
+      } else if (
+        own &&
+        !isUnit(item) &&
+        !edge &&
+        (item.kind !== 'mark' || last) &&
+        !lackedMarker(ctx.doc, item)
+      ) {
+        continue;
+      }
+
+      // Inserted with the control, as a new control's prompt is (`contentUnits`); a mark the
+      // block holds stays its suggestion's (`RevisionReader.forPrompt`)
+      const by = item.by !== null && item.by !== fixed ? item.by : controlInserter(open);
+      const dels = item.dels.filter((id) => id !== fixed);
+      const labels = { ...item, by, dels, within: open.within };
+      out.push(own ? { ...labels, prompt: true } : labels);
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -473,9 +673,10 @@ function givePrompt(
     original.children.filter((child) => !isControlContent(child))
   );
   insertItems(doc, story, emptied.after, units);
+  const mark = promptParagraphEnd(doc, story, emptied.mark, units);
   dropParagraphs(doc, story, emptied.dropped, true);
   if (emptied.edges.length > 0) {
-    noteSplitPart(doc, story, emptied.edges, units);
+    noteSplitPart(doc, emptied.edges, units);
   }
 
   if (emptied.decided) {
@@ -484,7 +685,7 @@ function givePrompt(
 
   const prompted: OrderedItem = { ...open, prompt: true, node, leaf: undefined };
   replaceItems(doc, story, [open], [prompted]);
-  const untracked = untrack(doc, story, prompted, emptied.went);
+  const untracked = untrack(doc, story, prompted, emptied.went, units);
   const before = doc.originals.get(shell.id);
   setOriginal(doc, shell.id, original);
   if (!emptied.decided) {
@@ -494,12 +695,33 @@ function givePrompt(
       dropped: emptied.dropped,
       went: emptied.went,
       untracked,
+      mark,
     });
   }
 
   // The paragraph is drawn again with its prompt
-  recordPromptMarkChange(doc, emptied.mark);
+  recordPromptMarkChange(doc, mark);
   return true;
+}
+
+/**
+ * The mark that ends the last paragraph of a prompt whose units go before `mark`: `mark`, or
+ * when the prompt has two or more paragraphs, `mark` as one of the prompt's marks, as a load
+ * marks them (`loadBlockControl`), so its paragraph goes too while content replaces the prompt.
+ */
+function promptParagraphEnd(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  mark: OrderedItem,
+  units: readonly OrderedItem[]
+): OrderedItem {
+  if (!units.some((unit) => unit.kind === 'mark')) {
+    return mark;
+  }
+
+  const marked: OrderedItem = { ...mark, prompt: true, leaf: undefined };
+  replaceItems(doc, story, [mark], [marked]);
+  return marked;
 }
 
 /**
@@ -548,11 +770,23 @@ function dropParagraphs(
   }
 }
 
-/** Per document, the prompt units of each part of a split control, by its split edges. */
-const splitParts = new WeakMap<
-  OrderedDocument,
-  Map<OrderedItem, { readonly story: OrderedStory; readonly edges: readonly OrderedItemAddress[] }>
->();
+/** Per document, the split edges that end each part of a split control, by its first prompt unit. */
+const splitParts = new WeakMap<OrderedDocument, Map<OrderedItem, readonly OrderedItemAddress[]>>();
+
+/** The parts of the controls Enter split, by their first prompt unit, as a checkpoint saves them. */
+export function splitPartsOf(
+  doc: OrderedDocument
+): ReadonlyMap<OrderedItem, readonly OrderedItemAddress[]> {
+  return splitParts.get(doc) ?? new Map();
+}
+
+/** Give back the parts of the controls Enter split, as a checkpoint saved them. */
+export function restoreSplitParts(
+  doc: OrderedDocument,
+  parts: ReadonlyMap<OrderedItem, readonly OrderedItemAddress[]>
+): void {
+  splitParts.set(doc, new Map(parts));
+}
 
 /**
  * Note the units given to a part of a control Enter split. Each part is a control of its own:
@@ -561,7 +795,6 @@ const splitParts = new WeakMap<
  */
 function noteSplitPart(
   doc: OrderedDocument,
-  story: OrderedStory,
   edges: readonly OrderedItem[],
   units: readonly OrderedItem[]
 ): void {
@@ -576,8 +809,10 @@ function noteSplitPart(
     splitParts.set(doc, parts);
   }
 
-  const record = { story, edges: edges.map(({ space, offset }) => ({ space, offset })) };
-  parts.set(first, record);
+  parts.set(
+    first,
+    edges.map(({ space, offset }) => ({ space, offset }))
+  );
   recordUndo(doc, () => parts.delete(first));
 }
 
@@ -588,28 +823,35 @@ function noteSplitPart(
 function unsplit(doc: OrderedDocument): void {
   const parts = splitParts.get(doc);
   if (!parts) return;
-  for (const [first, record] of [...parts]) {
-    const { story } = record;
-    const merged = record.edges.some((address) => {
-      const edge = itemAt(story, address);
-      return edge === null || isHidden(doc, edge);
-    });
-    if (first.gone || !merged) {
-      if (first.gone) parts.delete(first);
+  for (const [first, edges] of [...parts]) {
+    if (first.gone) {
+      parts.delete(first);
+      continue;
+    }
+
+    // The part's story: the one that holds its first unit, live and after an open
+    const story = storyOfItem(doc, first);
+    const merged =
+      story !== null &&
+      edges.some((address) => {
+        const edge = itemAt(story, address);
+        return edge === null || isHidden(doc, edge);
+      });
+    if (story === null || !merged) {
       continue;
     }
 
     for (let unit: OrderedItem | null = first; unit?.prompt === true; unit = story.tree.next(unit))
       if (!unit.gone && isUnit(unit)) relabel(doc, story, unit, { gone: true });
     parts.delete(first);
-    recordUndo(doc, () => parts.set(first, record));
+    recordUndo(doc, () => parts.set(first, edges));
     const mark = shownMarkFrom(doc, story, first);
     if (mark) recordPromptMarkChange(doc, mark);
   }
 }
 
 /** Set a control's original, in the undo record. */
-function setOriginal(doc: OrderedDocument, id: string, node: OoxmlNode | undefined): void {
+export function setOriginal(doc: OrderedDocument, id: string, node: OoxmlNode | undefined): void {
   const before = doc.originals.get(id);
   if (node) doc.originals.set(id, node);
   else doc.originals.delete(id);
@@ -654,6 +896,14 @@ function restoreControl(
   open: OrderedItem,
   before: PromptedByEdit
 ): void {
+  // The prompt's last paragraph is the control's own again
+  if (before.mark.prompt === true) {
+    const { prompt: _prompt, ...labels } = before.mark;
+    const plain: OrderedItem = { ...labels, leaf: undefined };
+    replaceItems(doc, story, [before.mark], [plain]);
+    recordPromptMarkChange(doc, plain);
+  }
+
   const units: OrderedItem[] = [];
   let mark: OrderedItem | null = null;
   for (const item of ownItems(story.tree.items(story.tree.next(open)), open)) {

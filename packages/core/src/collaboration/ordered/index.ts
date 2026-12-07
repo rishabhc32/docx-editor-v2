@@ -65,7 +65,6 @@ export {
   createOrderedDocument,
   createOrderedItem,
   addOrderedStory,
-  isHidden as isOrderedItemHidden,
   itemAt as orderedItemAt,
   statusOf as orderedStatusOf,
   type OrderedItemInit,
@@ -110,6 +109,7 @@ export {
 export {
   orderedPackageMedia,
   writeOrderedCheckpoint,
+  type OrderedCheckpointWriteOptions,
   type OrderedPackageMedia,
 } from './compose/checkpoint.ts';
 export type { OrderedResourceOptions } from './compose/resources.ts';
@@ -165,9 +165,10 @@ export type { OrderedLinkTarget } from './edits/links.ts';
 export type { OrderedPageField } from './edits/fields.ts';
 export type { OrderedTocBookmark, OrderedTocRow } from './edits/toc.ts';
 export { decideOrdered, orderedCards, type OrderedCard } from './decide.ts';
-export { orderedCardOf } from './card-of.ts';
+export { isOrderedItemHidden, orderedCardOf } from './card-of.ts';
 export { orderedSuggestionsOfRevision, type OrderedRevisionName } from './client/ops/review.ts';
 export { orderedReplacedSuggestions, type OrderedReplacedSuggestion } from './compose/replaced.ts';
+export { orderedUnitTyper, type OrderedTyper } from './model/typers.ts';
 export { ORDERED_CHANGE_KINDS, type OrderedGroupEditChange } from './change/kinds/registry.ts';
 export type {
   OrderedInsertObjectChange,
@@ -347,6 +348,7 @@ export type {
   OrderedChangeResult,
 } from './change/read.ts';
 export { applyOrderedChange, type OrderedChangeOutcome } from './change/apply.ts';
+export { compactOrdered, type OrderedCompaction } from './change/compact.ts';
 export { orderedCardSeen, orderedDecidedCards } from './change/apply-decide.ts';
 export {
   validateOrderedBatch,
@@ -430,10 +432,14 @@ export type { OrderedClientRefusalCode, OrderedClientRefusalReport } from './cli
 export {
   openOrderedCheckpoint,
   openOrderedWordFile,
+  orderedCheckpointBase,
   OrderedWordFileError,
+  type OrderedCheckpointOptions,
   type OrderedWordFile,
   type OrderedWordFileOptions,
 } from './client/open.ts';
+export type { OrderedWordBase, OrderedWordBaseBytes } from './model/checkpoint.ts';
+export { closeOrderedRoom, type OrderedRoomClose } from './client/close.ts';
 export {
   orderedWebSocketTransport,
   type OrderedConnection,

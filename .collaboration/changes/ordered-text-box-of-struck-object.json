@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A party's typing, deletion, Enter, tab or paste in the text box of an object that another person's pending deletion struck (a deletion of the object, or the source of a move) was accepted. The words went inside that person's deletion, so an accept of it took them away undecided and left their suggestion on no card. A party's format or paragraph change in the text box of a move's source was accepted on a card of its own, while the engine decides a record inside the source with the move, so in the saved Word file neither change could be accepted or rejected alone.",
+  "after": "Such an edit is refused as nested, the mirror of a party's deletion of an object whose text box shows another person's pending insertion or deletion. Once the deletion is rejected, the edit is a suggestion. A pending format or paragraph change there passes, as in the other order, except in a move's source, where it is refused as nested too because no card holds it with the move; in the moved copy it joins the move's card. The person who struck the object may still edit its text box.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. Only the policy verdict of such an edit changes: a replay applies a log's changes without judging them again, so a log that an earlier build accepted opens as before.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/text-box-of-struck-object.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-text-box-of-struck-object.test.ts"
+  ],
+  "changeset": "ordered-text-box-of-struck-object",
+  "migration": null
+}

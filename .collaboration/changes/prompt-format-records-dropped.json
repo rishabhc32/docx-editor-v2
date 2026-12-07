@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A control that names no glossary prompt kept its replaced prompt in a new glossary block with the format records on its runs. Accept All in the editor alone left that record pending in the glossary for good, with no card, and Reject All showed the prompt again with one card left. The room showed the original prompt again, with the record, when the content went by a decision or a deletion.",
+  "after": "The glossary block keeps the prompt's runs as they were before their format records (withRunFormatsRejected in promptToRetain), as Word drops the runs with every revision on them. The room's settle shows that same prompt (keptPrompt) and keeps showing it while a later fill went by a decision or a deletion. Undo or a take-back of the fill gives the format back.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format and the checkpoint format do not change. A prompt that held a format record gets a new glossary block name, from its content without the record; a file written before names its block on the control, and that name stays. The room refuses no new change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/editor/__tests__/suggesting-control-prompt-reject.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-controls-prompt-format-dropped.test.ts"
+  ],
+  "changeset": "prompt-format-records-dropped",
+  "migration": null
+}

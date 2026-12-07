@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "Taking back an Enter that split a link or a control (its author's undo or Backspace, or the organiser's undo of a direct Enter) always joined the two parts. When another person's words typed at the first part's end, or the new link of their new target for the first part, lay between the parts, one container took them in: the words became link text, and the new link was saved inside the old one, a nested w:hyperlink that the engine never writes.",
+  "after": "When something that still shows lies between the parts, the take-back keeps the two parts as a decision on the Enter keeps them, as the engine and Word do on a reject. With nothing between them, the take-back still leaves one container.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy applies the change log with the same code version, so the copies agree. A checkpoint holds the kept parts as items with no suggestion, a form it already reads and writes. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/split-link-take-back.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/fields-apply.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-enter-containers.test.ts"
+  ],
+  "changeset": "ordered-split-take-back-apart",
+  "migration": null
+}

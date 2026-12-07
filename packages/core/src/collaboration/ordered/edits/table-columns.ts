@@ -9,9 +9,10 @@ import { insertItems, relabel } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import type { OrderedItem, OrderedPropertyTarget, OrderedSuggestion } from '../model/types.ts';
 import { childNamed, isWml, withChildren } from '../ooxml-nodes.ts';
-import { closeOf, itemsInside, refuseLockedTable } from '../placement.ts';
+import { closeOf, itemsInside } from '../placement.ts';
+import { refuseLockedTable } from '../locked-content.ts';
 import { retractSuggestion } from './retract.ts';
-import { holdWithin, suggestionFor, takeBack, type Ctx } from './context.ts';
+import { holdWithin, nestedIn, suggestionFor, takeBack, withNewIds, type Ctx } from './context.ts';
 import {
   blockOf,
   cellsOf,
@@ -34,7 +35,7 @@ import {
   viewPart,
 } from './templates.ts';
 import { takeBackNotesOf } from './note-body.ts';
-import { struckAlready } from './text.ts';
+import { recordedPending, struckAlready } from './text.ts';
 
 /** The cell with a template `w:cellIns`, so it loads as the edit's suggestion's own cell. */
 function asInsertedCell(ctx: Ctx, cell: OoxmlElement): OoxmlElement {
@@ -114,7 +115,7 @@ function placeNewCells(
         ctx,
         ctx.direct ? asInsertedCell(ctx, cell) : withoutRecord(cell),
         sid
-      );
+      ).map((item) => nestedIn(item, beside.within));
       insertItems(ctx.doc, ctx.story, at, items);
       const first = items[0];
       if (first) added.set(cell.id, first);
@@ -143,12 +144,32 @@ function recordWidths(
   const flags = ctx.direct ? {} : { untracked: true };
   const record = (target: OrderedPropertyTarget, element: OoxmlElement) =>
     elementRecord(ctx, sid, target, element, tableCells, flags);
+
+  // A suggestion lends from the original of the pending records of the grid and of a cell's width
+  // too (the engine's `lentGrid`, `withRecordLending`): the record names them (`over`), so their
+  // reject keeps the column lent. The grid's keeps that original as the engine split it
+  // (`w:tblGridChange`): only it says where the column went
+  const lent = (open: OrderedItem, target: 'tblGrid' | 'tcPr', element: OoxmlElement) => {
+    const given = record(target, element);
+    const over = ctx.direct ? [] : recordedPending(ctx, open, target);
+    if (over.length === 0 || given.element === null) {
+      return given;
+    }
+
+    const original = childNamed(element, 'tblGridChange');
+    const children = [...given.element.children, ...(original ? [withNewIds(ctx, original)] : [])];
+    return { ...given, over, element: withChildren(given.element, children) };
+  };
   const tableOpen = openOf(ctx, before);
   if (!tableOpen) throw new OrderedRefusal('malformed-story', 'a table with no open item');
   for (const name of ['tblPr', 'tblGrid'] as const) {
     const was = childNamed(before, name);
     const now = childNamed(after, name);
-    if (now && !same(was, now)) withRecord(ctx, tableOpen, record(name, now));
+    if (!now || same(was, now)) {
+      continue;
+    }
+
+    withRecord(ctx, tableOpen, name === 'tblGrid' ? lent(tableOpen, name, now) : record(name, now));
   }
 
   const old = cellsOf(before);
@@ -157,7 +178,9 @@ function recordWidths(
     const now = childNamed(cell, 'tcPr');
     if (!now || (was && same(childNamed(was, 'tcPr'), now))) continue;
     const open = was ? openOf(ctx, cell) : added.get(id);
-    if (open) withRecord(ctx, open, record('tcPr', now));
+    if (open) {
+      withRecord(ctx, open, lent(open, 'tcPr', now));
+    }
   }
 
   // A row's columns skipped before or after its cells, which Word's column rules for merged
@@ -174,8 +197,8 @@ function recordWidths(
   }
 }
 
-/** Strike a cell and everything in it with the suggestion (a `w:cellDel`). */
-function strikeCell(ctx: Ctx, open: OrderedItem, sid: string): void {
+/** Strike a cell (a `w:cellDel`) or a row, and everything in it, with the suggestion. */
+function strike(ctx: Ctx, open: OrderedItem, sid: string): void {
   const close = closeOf(ctx.story, open);
   for (const edge of [open, close]) {
     relabel(ctx.doc, ctx.story, edge, { dels: [...edge.dels, sid] });
@@ -301,16 +324,21 @@ function deleteColumn(
 
 /**
  * A direct deletion: the untracked op removed the column's cells, so the table shrinks. They
- * are struck with one settled deletion, which also records the widths the op changed.
+ * are struck with one settled deletion, which also records the widths the op changed. A row
+ * with no cell left goes whole, as the op removes it (Word, D17), with the records on it.
  */
 function deleteColumnDirect(ctx: Ctx, table: OoxmlElement, after: OoxmlElement): string | null {
   const now = cellsOf(after);
+  const kept = new Set(rowsOf(after).map((row) => row.id));
   let suggestion: OrderedSuggestion | null = null;
-  for (const [id, cell] of cellsOf(table)) {
-    const open = openOf(ctx, cell);
-    if (open && !now.has(id)) {
-      suggestion ??= suggestionFor(ctx);
-      strikeCell(ctx, open, suggestion.id);
+  for (const row of rowsOf(table)) {
+    const removed = kept.has(row.id) ? rowCells(row).filter((cell) => !now.has(cell.id)) : [row];
+    for (const node of removed) {
+      const open = openOf(ctx, node);
+      if (open) {
+        suggestion ??= suggestionFor(ctx);
+        strike(ctx, open, suggestion.id);
+      }
     }
   }
 
@@ -347,7 +375,7 @@ function deleteColumnTracked(ctx: Ctx, table: OoxmlElement, after: OoxmlElement)
     // Policy 1: a cell another pending deletion struck keeps that one deletion
     if (hasCellDel(kept) && !hasCellDel(cell) && !struckAlready(ctx, open.dels)) {
       suggestion ??= suggestionFor(ctx);
-      strikeCell(ctx, open, suggestion.id);
+      strike(ctx, open, suggestion.id);
     }
   }
 

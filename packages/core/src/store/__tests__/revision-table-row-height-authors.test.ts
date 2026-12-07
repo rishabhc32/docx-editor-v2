@@ -2,7 +2,7 @@
 // author's change is one card, a decision of either one takes only its own height, and a
 // decision of the author whose `w:tblPrChange` the table holds moves the other's part into a
 // row-level `w:tblPrExChange`, as Word's reject does.
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import {
   applyTreeOp,
   planRevisionBatch,
@@ -271,4 +271,66 @@ test("a table change over another author's height moves that height onto its row
   const all = decide(part, 'reject');
   expect(heights(all)).toEqual([]);
   expect(records(all)).toEqual([]);
+});
+
+// A row's own anchor copies the table's properties (`w:tblPrEx`). A pending table record's new
+// value stays the record's: a copy on the row would keep it there after the record's reject,
+// and Word would show the row aligned while the table is not (ECMA-376 Part 1, 17.4.61).
+describe('a height in a table whose pending record aligns it', () => {
+  const align = (part: OoxmlPart): OoxmlPart => {
+    const table = part.root.children.find((n) => n.kind === 'body');
+    const tbl =
+      table && table.kind !== 'textValue' ? table.children.find((n) => n.kind === 'table') : null;
+    const result = applyTreeOp(part, {
+      op: 'setTableProperties',
+      tableId: tbl!.id,
+      justification: 'center',
+      revision: ANA,
+    });
+    if (!result.ok) {
+      throw Error(result.reason);
+    }
+
+    return result.part;
+  };
+  const exceptions = (part: OoxmlPart): string[] =>
+    [...serializeOoxmlPart(part).matchAll(/<w:tblPrEx>(.*?)<w:tblPrExChange/g)].map((m) => m[1]!);
+
+  test("the row's anchor leaves the alignment to the table's record", () => {
+    const part = tracked(align(load(base)), 2, 1000);
+    expect(exceptions(part)).toHaveLength(1);
+    expect(exceptions(part)[0]).not.toContain('<w:jc');
+  });
+
+  test('a reject of every change gives the table back as it was', () => {
+    const part = tracked(align(load(base)), 2, 1000);
+    expect(asWord(decide(part, 'reject'))).toBe(asWord(load(base)));
+    const accepted = decide(part, 'accept');
+    expect(heights(accepted)).toEqual(['1000']);
+    expect(serializeOoxmlPart(accepted)).not.toContain('<w:tblPrEx');
+    expect(serializeOoxmlPart(accepted)).toContain('<w:jc w:val="center"/>');
+  });
+
+  // The other order: another author's table width moves Ana's height onto its row
+  test("a reject of another author's table width leaves the moved height's row as it was", () => {
+    const before = tracked(load(base), 0, 800);
+    const table = before.root.children.find((n) => n.kind === 'body');
+    const tbl =
+      table && table.kind !== 'textValue' ? table.children.find((n) => n.kind === 'table') : null;
+    const result = applyTreeOp(before, {
+      op: 'setTableProperties',
+      tableId: tbl!.id,
+      preferredWidth: { type: 'pct', value: 5000 },
+      revision: NX,
+    });
+    if (!result.ok) {
+      throw Error(result.reason);
+    }
+
+    expect(exceptions(result.part)[0]).not.toContain('w:type="pct"');
+    const rejected = decide(result.part, 'reject', 'nx7194');
+    expect(heights(rejected)).toEqual(['800']);
+    expect(serializeOoxmlPart(rejected)).not.toContain('w:type="pct"');
+    expect(asWord(decide(rejected, 'reject'))).toBe(asWord(load(base)));
+  });
 });

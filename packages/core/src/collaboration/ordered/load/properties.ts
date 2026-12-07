@@ -4,6 +4,7 @@
 
 import type { OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.ts';
 import { validNumberingRevision } from '../../../store/store/revision-property-records.ts';
+import { unchangedGridRecord } from '../../../store/store/revision-table-rebuild.ts';
 import { REVISION_ROLE } from '../model/revision-ids.ts';
 import type {
   OrderedFormatRecord,
@@ -105,6 +106,10 @@ export function containerShell(
         child.children.filter((c) => c !== record)
       )
     );
+
+    // A grid record that holds the grid as it is sets nothing, as the live one (`merge: []`):
+    // it holds a grid a later decision writes under it too
+    const unchanged = name === 'tblGrid' && unchangedGridRecord(child) !== undefined;
     props.push({
       kind: 'element',
       suggestion,
@@ -113,6 +118,7 @@ export function containerShell(
       element: current,
       fileRecord: record,
       recordUnchanged: true,
+      ...(unchanged ? { merge: [] } : {}),
     });
 
     // The container keeps the old properties as its own
@@ -130,7 +136,7 @@ export function containerShell(
  * keep the list, as Word retains `w:numPr` either way (Word for Mac on a `w:numberingChange`,
  * 2026-10-29). The record stays in the paragraph's properties, so a later list edit keeps,
  * drops or copies it as the engine's does; compose removes it once its suggestion is decided
- * (`withoutDecidedNumbering`). A malformed one stays file content, as the engine leaves it.
+ * (`withNumberingRecords`). A malformed one stays file content, as the engine leaves it.
  */
 function numberingRecords(state: LoadState, pPr: OoxmlElement): OrderedPropertyRecord[] {
   const numPr = childNamed(pPr, 'numPr');

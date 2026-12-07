@@ -23,6 +23,7 @@ import {
   surface,
   type Person,
 } from './editor-harness.ts';
+import { exportedRoom, storyAsRead } from './links-harness.ts';
 
 afterEach(closeAll);
 
@@ -41,6 +42,10 @@ const FILE = docx(
 );
 
 const count = (xml: string, what: string): number => xml.split(what).length - 1;
+
+/** Whether a `w:hyperlink` holds another one. */
+const nestedLink = (xml: string): boolean =>
+  /<w:hyperlink\b(?:(?!<\/w:hyperlink>).)*<w:hyperlink\b/.test(xml);
 
 function converged(room: OrderedLocalRoom, ...people: Person[]): void {
   for (const person of people) {
@@ -91,6 +96,26 @@ describe('Enter inside a link or a control', () => {
     expect(editorTexts(org)[0]).toBe('See the terms now.');
     expect(count(editorXml(org), '<w:hyperlink ')).toBe(1);
     converged(room, ana, org);
+  });
+
+  test("taking one's own Enter back keeps the two links when another person's link is between", async () => {
+    const { room, ana, org } = await seats();
+    const cy = await join(room, 'Cy', { wordFile: FILE });
+    caretAt(ana, 0, 7);
+    surface(ana).splitParagraph();
+    await settle();
+    // Cy proposes a new target for the first link: its words struck, a new link after them
+    caretAt(cy, 0, 5);
+    cy.editor.exec({ type: 'insertHyperlink', href: 'https://example.com/new' });
+    await settle();
+    surface(ana).undo();
+    await settle();
+    // One link around Cy's would nest it; the two parts stay, as a reject of the Enter leaves them
+    const saved = storyAsRead(exportedRoom(room, FILE));
+    expect(nestedLink(saved)).toBe(false);
+    expect(count(saved, '<w:hyperlink ')).toBe(3);
+    expect(count(editorXml(org), '<w:hyperlink ')).toBe(3);
+    converged(room, ana, cy, org);
   });
 
   test('splits a multi-line plain text control; the organiser can type in both halves', async () => {

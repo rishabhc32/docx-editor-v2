@@ -4,10 +4,10 @@
 // before and after it. This policy gives the same verdict per change, except where that check
 // misreads the Word form (design D9 lists them).
 
+import { isBlockToken } from '../compose/blocks.ts';
 import { promptControlOf, promptShows } from '../compose/paragraph.ts';
 import {
   isHidden,
-  isPending,
   itemsAddedBy,
   madeBy,
   pendingBy,
@@ -16,18 +16,28 @@ import {
 } from '../model/document.ts';
 import { threadRootOf } from '../model/comments.ts';
 import { makerOf, sameMaker, type OrderedMaker } from '../model/person.ts';
+import { goesToNewMark } from '../model/sections.ts';
 import { textBoxHostOf } from '../model/text-boxes.ts';
 import {
   isUnit,
   type OrderedDocument,
   type OrderedItem,
+  type OrderedPropertyRecord,
   type OrderedStory,
 } from '../model/types.ts';
 import { orderedKindSpecOf } from '../change/kinds/registry.ts';
 import type { OrderedKindSpec } from '../change/kinds/spec.ts';
 import type { OrderedChangeOutcome } from '../change/apply.ts';
 import type { OrderedCaret, OrderedTouched } from '../change/targets.ts';
-import { fillsOthersPrompt } from './over-prompt.ts';
+import {
+  appliedNested,
+  caretInside,
+  insertedByOthers,
+  paragraphMarkOf,
+  struckByOthers,
+} from './inside.ts';
+import { atShownPrompt, fillsOthersPrompt } from './over-prompt.ts';
+import { groupOffCard } from './group-off-card.ts';
 import {
   isOrderedCommentChange,
   isOrderedEditChange,
@@ -90,6 +100,14 @@ const PROPERTY_KINDS: ReadonlySet<OrderedChange['kind']> = new Set([
   'table-property',
 ]);
 
+/**
+ * Edits that write only deletion records: judged once applied by the items they struck
+ * (`appliedNested`), not by every item their range or target covers. A cell's last mark is never
+ * joined or struck, and an empty cell has no words, so a range through another person's new cell
+ * that strikes nothing there writes nothing in their suggestion.
+ */
+const STRIKES_ONLY: ReadonlySet<OrderedChange['kind']> = new Set(['delete', 'join']);
+
 /** Edits that add a container beside their target. */
 const BESIDE_KINDS: ReadonlySet<OrderedChange['kind']> = new Set(['insert-row', 'insert-column']);
 
@@ -140,37 +158,6 @@ function isFurniture(doc: OrderedDocument, story: OrderedStory | null): boolean 
   return part?.root.localName === 'hdr' || part?.root.localName === 'ftr';
 }
 
-/** Other people's pending suggestions that inserted an item or a container around it. */
-function insertedByOthers(doc: OrderedDocument, maker: OrderedMaker, item: OrderedItem): string[] {
-  const out: string[] = [];
-  if (item.by !== null && pendingByOther(doc, item.by, maker)) {
-    out.push(item.by);
-  }
-
-  for (const id of item.within.by) {
-    if (pendingByOther(doc, id, maker)) {
-      out.push(id);
-    }
-  }
-
-  return out;
-}
-
-/**
- * Whether another person's pending deletion holds the unit in Word: their `w:del` around its run.
- * A row or a cell they struck marks only the row or the cell (`within.dels`), so a format on its
- * text sits beside their deletion.
- */
-function struckByOthers(doc: OrderedDocument, maker: OrderedMaker, item: OrderedItem): boolean {
-  for (const id of item.dels) {
-    if (pendingByOther(doc, id, maker)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
 /** The shown cells of the row a cell is in, not those of a table nested in them. */
 function rowCellsOf(doc: OrderedDocument, story: OrderedStory, cell: OrderedItem): OrderedItem[] {
   let row: OrderedItem | null = null;
@@ -198,59 +185,56 @@ function cellsOfRow(doc: OrderedDocument, story: OrderedStory, row: OrderedItem)
 }
 
 /**
- * The cell a new column takes its width from, and its index in its row. A tracked column takes it
- * from the cell before it (the cell after it at the row's start), the cell a decision gives it
- * back to. A named cell that is not among its row's shown cells has index -1 and lends itself.
+ * Whether a row or a cell holds another person's pending property record. A new column changes
+ * it: the cell that lends its width lends from that record too, and a row's formatting record
+ * goes on the new cell. The host's check refuses it: rejecting the party's column alone no longer
+ * gives the table back as it was (the record keeps the lent width, as Word's reject keeps it),
+ * and the record on the new cell ties the other person's change to the column.
  */
-function lenderOf(
-  doc: OrderedDocument,
-  story: OrderedStory,
-  cell: OrderedItem,
-  where: 'left' | 'right'
-): { readonly index: number; readonly cell: OrderedItem | undefined } {
-  const cells = rowCellsOf(doc, story, cell);
-  const at = cells.indexOf(cell);
-  const index = where === 'right' || at <= 0 ? at : at - 1;
-  return { index, cell: index < 0 ? cell : cells[index] };
+function holdsOthersRecord(doc: OrderedDocument, maker: OrderedMaker, item: OrderedItem): boolean {
+  return item.props.some(
+    (r) =>
+      (r.kind !== 'element' || r.untracked !== true) && pendingByOther(doc, r.suggestion, maker)
+  );
 }
 
 /**
- * Whether a new column changes another person's pending row or cell record in `row`: the cell it
- * takes its width from lends from that record too, and a row's formatting record goes on the
- * new cell. The host's check refuses it: rejecting the party's column alone no longer gives
- * the table back as it was (the record keeps the lent width, as Word's reject keeps it), and
- * the record on the new cell ties the other person's change to the column.
+ * Whether a new column took width from a cell with another person's pending record, once applied:
+ * the record would keep the lent width (`holdsOthersRecord`). A tracked column takes it from the
+ * cell before each new cell (the cell after it at the row's start), the cell a decision gives it
+ * back to. Read where the new cells went, as a table with merged cells places them by its first
+ * row (`applyMergedColumnInsertion`), not beside the named cell. Their new cell may lend: a reject
+ * gives it the width back, and its own decision keeps it or gives it on (`planRevisionBatch`).
  */
-function columnChangesOthersRecords(
+function lendsFromOthers(
   doc: OrderedDocument,
   maker: OrderedMaker,
   story: OrderedStory,
-  row: OrderedItem,
-  lender: number
+  outcome: OrderedChangeOutcome
 ): boolean {
-  const records = (item: OrderedItem | undefined) =>
-    item?.props.some(
-      (r) =>
-        (r.kind !== 'element' || r.untracked !== true) && pendingByOther(doc, r.suggestion, maker)
-    ) === true;
-  return records(row) || records(cellsOfRow(doc, story, row)[lender]);
-}
+  for (const id of outcome.suggestions) {
+    for (const item of doc.labelled.get(id) ?? []) {
+      if (item.by !== id || item.token !== 'tc' || item.kind !== 'open' || !story.tree.has(item)) {
+        continue;
+      }
 
-/** The shown mark that ends the paragraph an item is in: the one Enter there copies. */
-function paragraphMarkOf(
-  doc: OrderedDocument,
-  story: OrderedStory,
-  from: OrderedItem
-): OrderedItem | null {
-  for (let at: OrderedItem | null = from; at !== null; at = story.tree.next(at))
-    if (at.kind === 'mark' && !isHidden(doc, at)) return at;
-  return null;
+      const cells = rowCellsOf(doc, story, item);
+      const at = cells.indexOf(item);
+      const lender = cells[at > 0 ? at - 1 : at + 1];
+      if (lender !== undefined && holdsOthersRecord(doc, maker, lender)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
  * Whether Enter at a caret gives its new paragraph another person's pending format or property
  * record: the new mark copies the mark it splits with its pending records (as Word copies a
- * pending paragraph change), so it would write under their name and join their card.
+ * pending paragraph change), so it would write under their name and join their card. A section's
+ * own record stays with the mark that ends the section (`goesToNewMark`).
  */
 function copiesOthersRecords(
   doc: OrderedDocument,
@@ -260,36 +244,40 @@ function copiesOthersRecords(
 ): boolean {
   const mark = paragraphMarkOf(doc, story, caret.at);
   if (mark === null) return false;
-  return [...mark.fmts, ...mark.props].some((r) => pendingByOther(doc, r.suggestion, maker));
+  const copied = [...mark.fmts, ...mark.props.filter(goesToNewMark)];
+  return copied.some((r) => pendingByOther(doc, r.suggestion, maker));
 }
 
 /**
  * Another person's pending numbering record (a file's own `w:numPr/w:ins` or `w:numberingChange`,
- * `load/properties.ts`) on a paragraph that a list change reaches, or null. The change would drop
- * the record or copy it into the party's own record, so the other person's suggestion would go
- * without a decision: refused as `others_suggestions`, as a page setup over another person's
- * pending section record is.
+ * `load/properties.ts`) on a paragraph mark that holds a paragraph record of the change's
+ * suggestions, or null. Only this change can have put that record there: such a numbering record
+ * comes only from the file, and a party owns no file record. Word decides a paragraph's numbering
+ * with its properties record: an accept or a reject of the party's record settles the other
+ * person's numbering too, so their suggestion would go without a decision. Refused as
+ * `others_suggestions`, as a page setup over another person's pending section record is. A change
+ * that leaves the paragraph as it is writes no record and passes, and so does a page setup: Word
+ * decides a section record apart from the paragraph's.
  */
 function othersNumbering(
   doc: OrderedDocument,
   maker: OrderedMaker,
-  change: OrderedEditChange,
-  touched: OrderedTouched
+  touched: OrderedTouched,
+  outcome: OrderedChangeOutcome
 ): string | null {
-  const list =
-    change.kind === 'new-list' ||
-    change.kind === 'list-level' ||
-    (change.kind === 'paragraph-property' &&
-      change.properties.some((p) => p.localName === 'numPr'));
-  if (!list) {
-    return null;
-  }
-
+  const made = new Set(outcome.suggestions);
+  const wrote = (record: OrderedPropertyRecord) =>
+    (record.target === 'pPr' || record.target === 'numPr') && made.has(record.suggestion);
   for (const item of touched.items) {
-    for (const record of item.kind === 'mark' ? item.props : []) {
-      if (record.target === 'numPr' && pendingByOther(doc, record.suggestion, maker)) {
-        return record.suggestion;
-      }
+    if (item.kind !== 'mark' || !item.props.some(wrote)) {
+      continue;
+    }
+
+    const other = item.props.find(
+      (record) => record.target === 'numPr' && pendingByOther(doc, record.suggestion, maker)
+    );
+    if (other !== undefined) {
+      return other.suggestion;
     }
   }
 
@@ -304,10 +292,13 @@ function insertedByOwn(doc: OrderedDocument, maker: OrderedMaker, item: OrderedI
 
 /**
  * Another person's pending suggestion on a shown item that the author's own pending suggestion
- * inserted, or null: their deletion over it, their format on it, or their property change on it.
- * Taking the item back takes their record with it, so their suggestion would shrink or go
- * without a decision. The host's check keeps such a record as it stood when it rejects the
- * author's own suggestions, so it finds the record changed and refuses (`others_suggestions`).
+ * inserted, or null: their deletion over it, their property change on it, or their format on it
+ * when it is a paragraph mark. Taking the item back takes their record with it, so their
+ * suggestion would shrink or go without a decision. The host's check keeps such a record as it
+ * stood when it rejects the author's own suggestions, so it finds the record changed and refuses
+ * (`others_suggestions`). Their format on a unit goes with the unit: Word and the editor alone
+ * remove one's own insertion with the `w:rPrChange` in its run, and so does a reject of the
+ * insertion, which decides that record with it (one card).
  */
 function othersOnOwn(doc: OrderedDocument, maker: OrderedMaker, item: OrderedItem): string | null {
   if (!insertedByOwn(doc, maker, item)) {
@@ -320,26 +311,7 @@ function othersOnOwn(doc: OrderedDocument, maker: OrderedMaker, item: OrderedIte
     }
   }
 
-  for (const record of [...item.fmts, ...item.props]) {
-    if (pendingByOther(doc, record.suggestion, maker)) {
-      return record.suggestion;
-    }
-  }
-
-  return null;
-}
-
-/** Another person's pending format on a unit, or null: Word nests it in the unit's run. */
-function othersFormatOn(
-  doc: OrderedDocument,
-  maker: OrderedMaker,
-  item: OrderedItem
-): string | null {
-  if (!isUnit(item)) {
-    return null;
-  }
-
-  for (const record of item.fmts) {
+  for (const record of isUnit(item) ? item.props : [...item.fmts, ...item.props]) {
     if (pendingByOther(doc, record.suggestion, maker)) {
       return record.suggestion;
     }
@@ -349,26 +321,19 @@ function othersFormatOn(
 }
 
 /**
- * Another person's pending suggestion that a strike of a shown item would change, or null: on
- * the author's own items, as `othersOnOwn` reads them; on other units not struck already (policy
- * 1), their format. Word nests a run's format record in the run's deletion, so taking the
- * deletion back takes the format back too, and today's check finds it changed (`package` or
- * `others_suggestions`). A mark's, a row's or a cell's record sits beside the deletion.
+ * Another person's pending suggestion that a strike of a shown item would change, or null: their
+ * deletion, mark format or property change on the author's own new item (`othersOnOwn`). Their
+ * format on other words stays: Word nests it in the run's deletion, and a reject of the deletion
+ * keeps it, as the editor alone does (`planRevisionBatch`). A strike leaves a prompt's items,
+ * which are no content (`deleteText`); content in place of the prompt is judged by the prompt's
+ * rules (`fillsOthersPrompt`).
  */
 function othersUnderStrike(
   doc: OrderedDocument,
   maker: OrderedMaker,
   item: OrderedItem
 ): string | null {
-  if (insertedByOwn(doc, maker, item)) {
-    return othersOnOwn(doc, maker, item);
-  }
-
-  if (isHidden(doc, item) || item.dels.some((id) => isPending(doc, id))) {
-    return null;
-  }
-
-  return othersFormatOn(doc, maker, item);
+  return item.prompt === true ? null : othersOnOwn(doc, maker, item);
 }
 
 /**
@@ -394,29 +359,6 @@ function breaksBlockPrompt(
   return false;
 }
 
-/** Whether a row, a cell, a table or a note that `id` inserted holds an item. */
-const heldByNew = (item: OrderedItem, id: string): boolean =>
-  item.within.by.includes(id) || (item.quiet && item.by === id);
-
-/**
- * Whether a caret's new items go inside another person's pending insertion, where Word nests
- * them in it: between two of its units (one run of theirs), or in a row, a cell, a table or a
- * note it made. A caret is where the change's new items go: past struck text, as the engine
- * types there (`OrderedCaret`). Beside their paragraph mark, a link's or a control's edge, or
- * between their deletion and their insertion, the new run sits beside their suggestions, as the
- * host's check reads the Word file.
- */
-function caretInside(doc: OrderedDocument, maker: OrderedMaker, caret: OrderedCaret): boolean {
-  const { before, at } = caret;
-  if (before === null) return false;
-  const around = new Set(insertedByOthers(doc, maker, at));
-  return insertedByOthers(doc, maker, before).some(
-    (id) =>
-      around.has(id) &&
-      ((isUnit(before) && isUnit(at)) || heldByNew(before, id) || heldByNew(at, id))
-  );
-}
-
 /**
  * Whether a caret of a party's edit puts its new items inside another person's suggestion: in
  * their insertion, or, for Enter, in a paragraph whose mark has their pending record.
@@ -428,17 +370,17 @@ function caretNested(
   story: OrderedStory | null,
   caret: OrderedCaret
 ): boolean {
-  if (caretInside(doc, maker, caret)) {
+  // At a link's or a control's start the items go beside it, or in a control the keyboard types
+  // in (`siteAt`, `insideSite`), and at a shown prompt by the prompt's rules: judged once applied
+  // (`appliedNested`)
+  const { before } = caret;
+  const atStart = before !== null && before.kind === 'open' && !isBlockToken(before);
+  const placed = atStart || (story !== null && atShownPrompt(doc, story, caret));
+  if (!placed && caretInside(doc, maker, story, caret)) {
     return true;
   }
 
   return change.kind === 'split' && story !== null && copiesOthersRecords(doc, maker, story, caret);
-}
-
-/** A new column's story, and the row index of the cell it takes its width from (-1: none). */
-interface NewColumn {
-  readonly story: OrderedStory | null;
-  readonly lender: number;
 }
 
 /**
@@ -446,46 +388,41 @@ interface NewColumn {
  * is beside their row or column, not inside, unless the table itself is their pending insertion;
  * a new row copies the shown properties of the row beside it and no change record (the engine's
  * `insertTableRow`). But a column cuts through every row, so a new column (`column`) is inside
- * another person's new row, and inside a row they struck.
+ * another person's new row, inside a row they struck, and inside their pending row record. The
+ * cell it takes its width from is judged once applied (`lendsFromOthers`).
  */
 function besideNested(
   doc: OrderedDocument,
   maker: OrderedMaker,
   item: OrderedItem,
-  column: NewColumn | null
+  column: boolean
 ): boolean {
   if (item.within.by.some((id) => pendingByOther(doc, id, maker))) {
     return true;
   }
 
-  if (column === null || item.kind !== 'open' || item.token !== 'tr') {
+  if (!column || item.kind !== 'open' || item.token !== 'tr') {
     return false;
   }
 
   // A new column puts a cell in every row: in another person's new row it is inside their row,
   // and in a row they struck it is inside their deletion, in every place (the host's check passes
   // only the left edge, as that cell comes before the range)
-  if (
-    (item.by !== null && pendingByOther(doc, item.by, maker)) ||
-    struckByOthers(doc, maker, item)
-  ) {
-    return true;
-  }
-
-  const { story, lender } = column;
   return (
-    lender >= 0 && story !== null && columnChangesOthersRecords(doc, maker, story, item, lender)
+    (item.by !== null && pendingByOther(doc, item.by, maker)) ||
+    struckByOthers(doc, maker, item) ||
+    holdsOthersRecord(doc, maker, item)
   );
 }
 
 /**
  * Whether a range or a target reaches inside another person's pending suggestion at one shown
- * item, as Word nests the change in it. It is inside when it reaches a unit they inserted; a
- * property change on a mark or a container they inserted sits beside their insertion (Word
- * writes its change record beside the `w:ins`). A format on text or an object they struck is
- * inside their deletion too (Word nests the format in it); a property change on a paragraph
- * mark, a row or a table they struck is not (Word writes its change record beside the deletion
- * mark). A control value or a new link target reaches the units it strikes.
+ * item, as Word nests the change in it: a change that is not a property change, on an item they
+ * inserted. A control value or a new link target reaches the units it strikes. A format or a
+ * property change is judged once applied, as only the outcome shows whether it wrote a record
+ * (`appliedNested`): a run's record goes in their `w:ins` or `w:del`, and a mark's, a row's or
+ * a table's beside it. Taking over their pending record is refused once applied too
+ * (`checkApplied`).
  */
 function itemNested(
   doc: OrderedDocument,
@@ -493,11 +430,7 @@ function itemNested(
   item: OrderedItem,
   properties: boolean
 ): boolean {
-  if (insertedByOthers(doc, maker, item).length > 0 && (!properties || isUnit(item))) {
-    return true;
-  }
-
-  return properties && isUnit(item) && struckByOthers(doc, maker, item);
+  return !properties && insertedByOthers(doc, maker, item).length > 0;
 }
 
 /**
@@ -522,24 +455,26 @@ function nested(
     return true;
   }
 
-  let column: NewColumn | null = null;
-  if (change.kind === 'insert-column') {
-    const named = touched.items.find((item) => item.kind === 'open' && item.token === 'tc');
-    const lender = story && named ? lenderOf(doc, story, named, change.where) : null;
-
-    // A new column that takes its width from another person's new cell changes that cell, under
-    // their card: read in the named cell's row, as their new column has a cell in every row
-    const by = lender?.cell?.by ?? null;
-    if (by !== null && pendingByOther(doc, by, maker)) {
-      return true;
-    }
-
-    column = { story, lender: lender?.index ?? -1 };
+  if (STRIKES_ONLY.has(change.kind)) {
+    return false;
   }
 
+  const column = change.kind === 'insert-column';
   for (const item of touched.items) {
     // A deletion leaves what is struck already as it is (policy 1)
     if (isHidden(doc, item) || (flags.strikes && pendingDeleters(doc, item).length > 0)) {
+      continue;
+    }
+
+    // A move range marker holds no content: a range that reaches it writes nothing in its move,
+    // as Word writes the two ranges side by side
+    if (item.moveRange === true) {
+      continue;
+    }
+
+    // A prompt's unit is struck or left by the prompt's rules: judged once applied
+    // (`appliedNested`)
+    if (item.prompt === true && isUnit(item)) {
       continue;
     }
 
@@ -582,33 +517,12 @@ function labelsFurniture(doc: OrderedDocument, id: string): boolean {
 }
 
 /**
- * Another person's pending suggestion that taking back `id` on one of its items would take back
- * too, or null: their deletion, format or property change on the author's own new item, or
- * their format Word nests in the author's own struck run.
- */
-function othersTakenWith(
-  doc: OrderedDocument,
-  maker: OrderedMaker,
-  item: OrderedItem,
-  id: string
-): string | null {
-  if (item.by === id) {
-    return othersOnOwn(doc, maker, item);
-  }
-
-  if (item.dels.includes(id)) {
-    return othersFormatOn(doc, maker, item);
-  }
-
-  return null;
-}
-
-/**
  * A take-back of the author's own pending suggestions. Taking back their own pending items takes
- * back another person's deletion, format or property change on those items too, and taking back
- * a deletion takes back the formats Word nests in the deleted runs, so both are refused
- * (`others_suggestions`): the host's check keeps such a record as it stood when it rejects the
- * party's own suggestions.
+ * back another person's deletion, mark format or property change on those items too, so it is
+ * refused (`others_suggestions`): the host's check keeps such a record as it stood when it rejects
+ * the party's own suggestions. Another person's format on the author's own new words goes with
+ * them (`othersOnOwn`), and their format in the author's own struck run stays when the deletion
+ * goes (`othersUnderStrike`).
  */
 function checkRetract(
   input: OrderedPolicyInput,
@@ -627,7 +541,7 @@ function checkRetract(
   if (!actor.suggests) return ALLOW;
   for (const id of suggestions) {
     for (const item of doc.labelled.get(id) ?? []) {
-      const other = othersTakenWith(doc, maker, item, id);
+      const other = item.by === id ? othersOnOwn(doc, maker, item) : null;
       if (other !== null) {
         return refuse('policy-not-own', 'others_suggestions', `${other} is on ${id}`);
       }
@@ -727,18 +641,19 @@ function checkEdit(input: OrderedPolicyInput, change: OrderedEditChange): Ordere
     return party;
   }
 
-  const numbering = othersNumbering(doc, maker, change, touched);
-  if (numbering !== null)
-    return refuse('policy-not-own', 'others_suggestions', `${numbering} holds a numbering record`);
-
   // A kind that writes a header or a footer always changes one (a watermark)
   if (flags.spec?.policy.furniture?.(change, doc)) {
     return refuse('policy-furniture', 'furniture');
   }
 
-  // Judged once applied (`checkApplied`): allowed when it changed nothing
-  if (appliedOnlyRefusal(input, change, flags) !== null) {
-    return ALLOW;
+  // Judged once applied (`checkApplied`): allowed when it changed nothing. A direct edit that
+  // types into a pending insertion makes no suggestion for that check to see: refused now
+  const held = appliedOnlyRefusal(input, change, flags);
+  if (held !== null) {
+    const into =
+      change.mode === 'edit' &&
+      touched.carets.some((c) => caretInside(doc, null, touched.story, c));
+    return into ? held : ALLOW;
   }
 
   // A strike takes back what it strikes, with another person's records on it
@@ -767,7 +682,9 @@ function checkEdit(input: OrderedPolicyInput, change: OrderedEditChange): Ordere
 
 /**
  * A party's edit judged by what it did: one that `appliedOnlyRefusal` names is allowed only when
- * it changed nothing, and a format or a property change may not take over another person's
+ * it changed nothing, it may not join a group of another person's that no card holds with it
+ * (`groupOffCard`), a paragraph record may not sit on another person's pending numbering
+ * (`othersNumbering`), and a format or a property change may not take over another person's
  * pending record (policy 2 is the organiser's alone): the host's check finds their suggestion
  * gone or changed (`others_suggestions` or `package`).
  */
@@ -780,10 +697,44 @@ function checkApplied(
   if (held !== null && outcome.suggestions.length > 0) return held;
   const doc = input.document;
   const maker = makerOf(input.actor.person);
+  const story = input.touched.story;
+  const lends =
+    change.kind === 'insert-column' &&
+    story !== null &&
+    lendsFromOthers(doc, maker, story, outcome);
+  if (lends || appliedNested(doc, maker, input.touched, outcome)) {
+    return refuse('policy-nested', 'nested');
+  }
+
+  const grouped = groupOffCardRefusal(doc, maker, outcome);
+  if (grouped !== null) {
+    return grouped;
+  }
+
+  const numbering = othersNumbering(doc, maker, input.touched, outcome);
+  if (numbering !== null) {
+    return refuse('policy-not-own', 'others_suggestions', `${numbering} holds a numbering record`);
+  }
+
   const taken = outcome.replaced.find((r) => !madeBy(doc, r.suggestion, maker));
   if (taken !== undefined)
     return refuse('policy-not-own', 'others_suggestions', `${taken.suggestion} is taken over`);
   return ALLOW;
+}
+
+/**
+ * The refusal of a suggestion the engine would decide with another person's pending suggestion
+ * that no card holds with it (`groupOffCard`), or null: the organiser could decide neither card.
+ */
+function groupOffCardRefusal(
+  doc: OrderedDocument,
+  maker: OrderedMaker,
+  outcome: OrderedChangeOutcome
+): OrderedPolicyVerdict | null {
+  const grouped = groupOffCard(doc, maker, outcome);
+  return grouped === null
+    ? null
+    : refuse('policy-nested', 'nested', `${grouped} is decided with it`);
 }
 
 /**
@@ -796,10 +747,15 @@ function checkApplied(
  *   (`nested`), no direct edit (`text` or `package`), no decision, and nothing that adds to or
  *   takes back another person's suggestion (`others_suggestions`).
  *   A direct edit, or an edit in a header or a footer, that makes no suggestion changes nothing,
- *   so it passes, judged once applied. A format or property change may not take over another
- *   person's pending record (policy 2 is the organiser's).
+ *   so it passes, judged once applied. A direct edit that types inside a pending insertion, the
+ *   party's own too, joins it with no suggestion of its own: refused before it applies. A format
+ *   or property change may not take over another person's pending record (policy 2 is the
+ *   organiser's).
  * - An organiser edits directly or suggests anywhere, and decides when the login says so. No one
- *   adds to or takes back another person's suggestion: that would write under their name.
+ *   adds to or takes back another person's suggestion: that would write under their name. A
+ *   suggestion of theirs that the engine would decide with another person's pending suggestion,
+ *   on no card with it, is refused as nested too (`groupOffCardRefusal`): a table, row or cell
+ *   change, or a revision around theirs or inside it (`holdersOf`).
  * - Everyone the login gives comments adds comment threads and replies, on any words (another
  *   person's pending suggestion too), but not in a header or a footer (`furniture`); only an
  *   organiser resolves a thread (`resolve`); a resolved thread takes no reply and no resolve
@@ -841,8 +797,20 @@ export function suggestionsOnlyPolicy(): OrderedRoomPolicy {
     },
     checkApplied(input: OrderedPolicyInput, outcome: OrderedChangeOutcome): OrderedPolicyVerdict {
       const { actor, change } = input;
-      if (!actor.suggests || !isOrderedEditChange(change)) return ALLOW;
-      return checkApplied(input, change, outcome);
+      if (!isOrderedEditChange(change)) {
+        return ALLOW;
+      }
+
+      if (actor.suggests) {
+        return checkApplied(input, change, outcome);
+      }
+
+      // An organiser's suggestion needs a card they can decide too; a direct edit makes none
+      if (change.mode !== 'suggest') {
+        return ALLOW;
+      }
+
+      return groupOffCardRefusal(input.document, makerOf(actor.person), outcome) ?? ALLOW;
     },
   };
 }

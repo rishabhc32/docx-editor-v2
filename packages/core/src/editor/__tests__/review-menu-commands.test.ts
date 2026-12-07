@@ -112,6 +112,32 @@ describe('shared Review menu commands', () => {
       editor.destroy();
     });
 
+    // Word decides a format record apart from the text change its runs sit in
+    for (const change of ['del', 'ins'] as const) {
+      test(`${action} decides a format record that reaches into another author's ${change}`, () => {
+        const format =
+          '<w:rPr><w:u w:val="single"/><w:rPrChange w:id="1" w:author="Ada"><w:rPr/></w:rPrChange></w:rPr>';
+        const text = change === 'del' ? 'delText' : 't';
+        const editor = mountEditor(
+          `<w:p><w:r>${format}<w:t>Base</w:t></w:r><w:${change} w:id="2" w:author="Grace">` +
+            `<w:r>${format}<w:${text}>Inner</w:${text}></w:r></w:${change}></w:p>`
+        );
+        const kinds = () =>
+          editor
+            .getReviewItems({ pairReplacements: false })
+            .flatMap((item) => (item.kind === 'revision' ? [item.revisionKind] : []));
+        const record = editor
+          .getReviewItems({ pairReplacements: false })
+          .find((item) => item.kind === 'revision' && item.revisionKind === 'format');
+        expect(editor[action](record!.key).ok).toBe(true);
+        expect(kinds()).toEqual([change === 'del' ? 'delete' : 'insert']);
+        const xml = serializeOoxmlPart(editor.surface!.session.storyParts()[0]!);
+        expect(xml).not.toContain('rPrChange');
+        expect(xml.includes('<w:u ')).toBe(action === 'acceptReviewItem');
+        editor.destroy();
+      });
+    }
+
     test(`${action} on a paragraph break preserves non-adjacent text with the same address`, () => {
       const address = 'w:id="1" w:author="Ada" w:date="2026-09-09T10:00:00Z"';
       const editor = mountEditor(
@@ -411,7 +437,8 @@ for (const action of ['accept', 'reject'] as const) {
       }
     });
   }
-  test(`${action} skips mixed unsupported changes, but a locked selected change aborts atomically`, async () => {
+  // A change a content control's lock keeps is skipped too, as Word's Accept All leaves it
+  test(`${action} skips mixed unsupported changes and a change a lock keeps`, async () => {
     for (const locked of [false, true]) {
       const supported = locked
         ? '<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>' +
@@ -426,15 +453,14 @@ for (const action of ['accept', 'reject'] as const) {
       try {
         const before = await editor.save();
         const result = editor.exec({ type: 'resolveAllReviewChanges', action });
-        expect(result.ok).toBe(!locked);
-        if (locked) expect(await editor.save()).toEqual(before);
-        else {
-          expect(result.revisions?.skipped).toHaveLength(1);
-          expect(result.revisions?.remaining).toBe(1);
-          expect(editor.can({ type: 'resolveAllReviewChanges', action }).ok).toBe(false);
-          editor.exec({ type: 'undo' });
-          expect(await editor.save()).toEqual(before);
-        }
+        expect(result.ok).toBe(true);
+        expect(result.revisions?.skipped.map((skip) => skip.reason).sort()).toEqual(
+          locked ? ['locked', 'unsupported-revision'] : ['unsupported-revision']
+        );
+        expect(result.revisions?.remaining).toBe(locked ? 2 : 1);
+        expect(editor.can({ type: 'resolveAllReviewChanges', action }).ok).toBe(false);
+        editor.exec({ type: 'undo' });
+        expect(await editor.save()).toEqual(before);
       } finally {
         editor.destroy();
       }

@@ -168,6 +168,85 @@ describe('typing over a prompt in suggesting mode', () => {
     }
   });
 
+  // Word for Mac, 2026-11-25 (`w58-after-own-delete.docx`): an author's Backspace over their own
+  // new words in a control leaves no revision, and the control shows its prompt again: the one it
+  // kept when the words replaced it, else Word's blank prompt (five spaces in no style, with no
+  // `w:sdtEndPr`) for a text control that names none, here Bea's own new control
+  test("deleting one's own words in a control shows its prompt again, with no revision", () => {
+    const own =
+      '<w:p><w:r><w:t xml:space="preserve">A: </w:t></w:r>' +
+      '<w:ins w:id="7" w:author="Bea" w:date="2026-11-25T00:00:00Z"><w:sdt><w:sdtPr><w:text/>' +
+      '</w:sdtPr><w:sdtContent><w:r><w:t>ab</w:t></w:r></w:sdtContent></w:sdt></w:ins>' +
+      '<w:r><w:t xml:space="preserve"> end.</w:t></w:r></w:p>';
+    for (const [body, start, typed, prompt] of [
+      [PROMPTED, PROMPT_START, true, PROMPT_RUN],
+      [own, 'A: '.length, false, '<w:r><w:t xml:space="preserve">     </w:t></w:r>'],
+    ] as const) {
+      const surface = suggesting(body);
+      if (typed) {
+        select(surface, start, start + 'Enter'.length);
+        surface.type('ab');
+      }
+
+      select(surface, start, start + 2);
+      surface.deleteBackward();
+      expect(surface.state().lastRejection).toBeFalsy();
+      expect(showsPrompt(surface)).toBe(true);
+      expect(content(surface)).toBe(prompt);
+      expect(serializeOoxmlPart(surface.session.part())).not.toContain('sdtEndPr');
+      expect(collectReviewItems({ storyPart: surface.session.part() }).map((i) => i.kind)).toEqual(
+        typed ? [] : ['revision']
+      );
+    }
+  });
+
+  // The same rule for a block control: it shows its prompt again only when the deletion leaves
+  // it with no content, so a second line of other words keeps it as it is.
+  test("deleting one's own words in a block control shows its prompt only when it empties", () => {
+    const own =
+      '<w:p><w:ins w:id="7" w:author="Bea" w:date="2026-11-25T00:00:00Z">' +
+      '<w:r><w:t>ab</w:t></w:r></w:ins></w:p>';
+    const block = (paragraphs: string) =>
+      '<w:sdt><w:sdtPr><w:placeholder><w:docPart w:val="PartyName"/></w:placeholder></w:sdtPr>' +
+      `<w:sdtContent>${paragraphs}</w:sdtContent></w:sdt><w:p><w:r><w:t>end.</w:t></w:r></w:p>`;
+    for (const [paragraphs, emptied] of [
+      [own, true],
+      [own + '<w:p><w:r><w:t>kept</w:t></w:r></w:p>', false],
+    ] as const) {
+      const surface = suggesting(block(paragraphs));
+      select(surface, 0, 2);
+      surface.deleteBackward();
+      expect(surface.state().lastRejection).toBeFalsy();
+      expect(showsPrompt(surface)).toBe(emptied);
+      expect(content(surface)).toContain(emptied ? PROMPT_RUN : '<w:t>kept</w:t>');
+      expect(collectReviewItems({ storyPart: surface.session.part() })).toEqual([]);
+    }
+  });
+
+  // Innermost first, as a decision empties controls: the inner control shows its prompt, and the
+  // control around it holds that prompt, so it keeps the inner control (an inline or a block one).
+  test("deleting one's own words in a nested control keeps the inner control", () => {
+    const inner =
+      '<w:sdt><w:sdtPr><w:tag w:val="inner"/><w:text/></w:sdtPr><w:sdtContent>' +
+      '<w:ins w:id="7" w:author="Bea" w:date="2026-11-25T00:00:00Z"><w:r><w:t>ab</w:t></w:r>' +
+      '</w:ins></w:sdtContent></w:sdt>';
+    const outer = (tagged: string) =>
+      `<w:sdt><w:sdtPr><w:tag w:val="outer"/></w:sdtPr><w:sdtContent>${tagged}</w:sdtContent></w:sdt>`;
+    for (const [body, start] of [
+      [`<w:p><w:r><w:t xml:space="preserve">A: </w:t></w:r>${outer(inner)}</w:p>`, 3],
+      [`${outer(`<w:p>${inner}</w:p>`)}<w:p><w:r><w:t>end.</w:t></w:r></w:p>`, 0],
+    ] as const) {
+      const surface = suggesting(body);
+      select(surface, start, start + 2);
+      surface.deleteBackward();
+      const xml = serializeOoxmlPart(surface.session.part());
+      expect(surface.state().lastRejection).toBeFalsy();
+      expect(xml).toContain('<w:tag w:val="outer"/></w:sdtPr>');
+      expect(xml).toContain('<w:tag w:val="inner"/><w:showingPlcHdr/>');
+      expect(xml.match(/<w:showingPlcHdr\/>/g)).toHaveLength(1);
+    }
+  });
+
   test('undo gives the prompt back as it was', () => {
     const surface = suggesting();
     const before = serializeOoxmlPart(surface.session.part());

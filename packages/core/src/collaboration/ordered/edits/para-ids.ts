@@ -17,6 +17,19 @@ export const isParagraphIdentity = (attribute: OoxmlAttribute): boolean =>
   (attribute.localName === 'paraId' || attribute.localName === 'textId');
 
 /**
+ * A copy of a node without `w14:paraId` and `w14:textId`: the change's minter gives new ones, and
+ * content compares without them.
+ */
+export function withoutParagraphIds(node: OoxmlElement, depth = 0): OoxmlElement {
+  if (depth > 64) return node;
+  const children = node.children.map((child) =>
+    child.kind === 'textValue' ? child : withoutParagraphIds(child, depth + 1)
+  );
+  const attributes = node.attributes.filter((a) => !isParagraphIdentity(a));
+  return withAttributes(withChildren(node, children), attributes);
+}
+
+/**
  * A new paragraph's mark space and Word ids, past every id `taken` names and every id this
  * session's new paragraphs hold. The session keeps the id until the edit's undo.
  */

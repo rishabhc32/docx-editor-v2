@@ -26,6 +26,12 @@ export function checkOrderedMediaPrefix(prefix: Uint8Array, media: {
 }): 'valid' | 'invalid' | 'whole';
 
 // @public
+export function closeOrderedRoom(room: OrderedRoom, base: OoxmlPackage): OrderedRoomClose;
+
+// @public
+export function compactOrdered(doc: OrderedDocument): OrderedCompaction;
+
+// @public
 export function composeOrderedPackage(doc: OrderedDocument, base: OoxmlPackage, options?: OrderedResourceOptions & OrderedPackageCommentOptions): OoxmlPackage;
 
 // @public
@@ -110,7 +116,7 @@ export function loadOrderedPackage(pkg: OoxmlPackage, options?: Omit<OrderedLoad
 export function newOrderedSuggestion(doc: OrderedDocument, attribution: OrderedAttribution, id?: string): OrderedSuggestion;
 
 // @public
-export function openOrderedCheckpoint(bytes: Uint8Array, options: OrderedWordFileOptions): OrderedWordFile;
+export function openOrderedCheckpoint(bytes: Uint8Array, options: OrderedCheckpointOptions): OrderedWordFile;
 
 // @public
 export function openOrderedWordFile(bytes: Uint8Array, options: OrderedWordFileOptions): OrderedWordFile;
@@ -540,6 +546,20 @@ export interface OrderedChangeWatermarkSize {
 }
 
 // @public
+export function orderedCheckpointBase(bytes: Uint8Array): OrderedWordBase;
+
+// @public
+export interface OrderedCheckpointOptions extends OrderedWordFileOptions {
+    readonly wordBase: Uint8Array;
+}
+
+// @public
+export interface OrderedCheckpointWriteOptions {
+    readonly order?: number;
+    readonly write: (bytes: Uint8Array) => Promise<void>;
+}
+
+// @public
 export interface OrderedClientChangesMessage {
     // (undocumented)
     readonly changes: readonly OrderedChange[];
@@ -614,6 +634,7 @@ export interface OrderedCollaborationOptions {
     readonly person?: OrderedPerson;
     readonly reconnectDelays?: readonly number[];
     readonly room: string;
+    readonly roomFile: (location: string, file: number) => Promise<Uint8Array>;
     readonly schedule?: OrderedSchedule | null;
     // (undocumented)
     readonly sessionId?: string;
@@ -621,7 +642,7 @@ export interface OrderedCollaborationOptions {
     // (undocumented)
     readonly transport: OrderedTransport;
     readonly upload: OrderedMediaUploader;
-    readonly wordFile: (location: string, file: number) => Promise<Uint8Array>;
+    readonly wordBase: (sha256: string) => Promise<Uint8Array>;
 }
 
 // @public
@@ -701,6 +722,11 @@ export interface OrderedCommentResolveChange extends OrderedChangeBase {
 
 // @public
 export type OrderedCommentThreadChange = OrderedCommentChange | OrderedCommentReplyChange | OrderedCommentResolveChange;
+
+// @public
+export interface OrderedCompaction {
+    readonly items: number;
+}
 
 // @public
 export interface OrderedComposedParagraph {
@@ -944,7 +970,9 @@ export interface OrderedDocument {
     readonly counters: OrderedCounters;
     readonly file: number;
     readonly labelled: Map<string, Set<OrderedItem>>;
+    readonly lastCounters: Map<string, number>;
     readonly movesWithRanges: Set<string>;
+    readonly namespaces: Map<string, OrderedPerson>;
     numbering: ReadonlySet<string> | null;
     readonly originals: Map<string, OoxmlNode>;
     readonly ownEdited: Map<string, Set<OrderedItem>>;
@@ -963,8 +991,11 @@ export interface OrderedDocument {
 }
 
 // @public
-export type OrderedEdit = {
+export type OrderedEdit =
+/** Typed text; `inside` names the inline control a caret on its edge types into. */
+    {
     readonly at: OrderedPlace;
+    readonly inside?: OrderedPlace;
     readonly kind: 'insert';
     readonly text: string;
 }
@@ -1132,6 +1163,7 @@ export interface OrderedEditOutcome {
 // @public
 export interface OrderedElementRecord {
     readonly acceptedOnly?: boolean;
+    readonly change?: string;
     // (undocumented)
     readonly element: OoxmlElement | null;
     readonly fileRecord?: OoxmlElement;
@@ -1141,8 +1173,10 @@ export interface OrderedElementRecord {
     readonly over?: readonly string[];
     readonly recordUnchanged?: boolean;
     readonly replaced?: string;
+    readonly replacedEarlier?: readonly string[];
     // (undocumented)
     readonly seq: number;
+    readonly settled?: boolean;
     // (undocumented)
     readonly suggestion: string;
     readonly tableCells?: readonly string[];
@@ -1244,6 +1278,7 @@ export type OrderedFormatRecord = {
     readonly properties: readonly OoxmlProperty[];
     readonly remove?: readonly string[];
     readonly replaced?: string;
+    readonly replacedEarlier?: readonly string[];
     readonly seq: number;
     readonly style?: OrderedStyleWrite;
     readonly suggestion: string;
@@ -1254,6 +1289,7 @@ export type OrderedFormatRecord = {
     readonly id: string;
     readonly kind: 'face';
     readonly replaced?: string;
+    readonly replacedEarlier?: readonly string[];
     readonly seq: number;
     readonly suggestion: string;
 };
@@ -1435,6 +1471,7 @@ export interface OrderedInsertBreakChange extends OrderedEditBase {
 
 // @public
 export interface OrderedInsertChange extends OrderedEditBase {
+    readonly inside?: OrderedChangeAddress;
     // (undocumented)
     readonly kind: 'insert';
     // (undocumented)
@@ -1648,6 +1685,7 @@ export interface OrderedItemLabels {
     quiet: boolean;
     retracted: boolean;
     taken?: string | null;
+    takenBackLendings: readonly OrderedElementRecord[];
     within: OrderedWithin;
 }
 
@@ -1756,11 +1794,9 @@ export interface OrderedListResource extends OrderedResourceBase {
 
 // @public
 export interface OrderedLoadOptions {
-    readonly commentPersons?: ReadonlyMap<string, OrderedPerson>;
     readonly file?: number;
     readonly maxDepth?: number;
     readonly maxItems?: number;
-    readonly persons?: ReadonlyMap<string, OrderedPerson>;
     readonly placeholders?: ReadonlyMap<string, readonly OoxmlNode[]>;
 }
 
@@ -1795,7 +1831,8 @@ export interface OrderedLocalRoomOptions {
     // (undocumented)
     readonly policy?: OrderedRoomPolicy;
     readonly room: string;
-    readonly wordFile: Uint8Array;
+    readonly roomFile: Uint8Array;
+    readonly wordBase: Uint8Array;
 }
 
 // @public
@@ -2142,6 +2179,7 @@ export interface OrderedParagraphOpRecord {
     readonly op: OrderedParagraphOp;
     readonly over?: readonly string[];
     readonly replaced?: string;
+    readonly replacedEarlier?: readonly string[];
     // (undocumented)
     readonly seq: number;
     // (undocumented)
@@ -2280,7 +2318,7 @@ export class OrderedRefusal extends Error {
 }
 
 // @public
-export type OrderedRefusalReason = 'unknown-story' | 'unknown-address' | 'unknown-suggestion' | 'unknown-comment' | 'other-file' | 'not-text' | 'splits-surrogate-pair' | 'item-in-tree' | 'too-deep' | 'too-many-items' | 'malformed-story' | 'invalid-edit' | 'empty-range' | 'not-pending' | 'stale-decision' | 'not-own-suggestion' | 'fixed-author' | 'not-direct' | 'stale-revert' | 'break-in-container' | 'single-line-control' | 'paragraphs-in-link' | 'no-paragraph-before' | 'no-paragraph-after' | 'hidden-target' | 'not-paragraph-start' | 'not-in-table' | 'not-in-link' | 'unknown-control' | 'link-not-plain' | 'control-without-properties' | 'move-of-suggestion' | 'move-of-container' | 'move-of-prompt' | 'move-into-itself' | 'others-in-row' | 'comment-without-range' | 'note-outside-body' | 'engine-refused' | 'name-taken' | 'foreign-resource' | 'missing-blob' | 'not-a-section' | 'not-one-field' | 'untracked-only' | 'locked' | 'not-covered';
+export type OrderedRefusalReason = 'unknown-story' | 'unknown-address' | 'unknown-suggestion' | 'unknown-comment' | 'other-file' | 'not-text' | 'splits-surrogate-pair' | 'item-in-tree' | 'too-deep' | 'too-many-items' | 'malformed-story' | 'invalid-edit' | 'empty-range' | 'not-pending' | 'stale-decision' | 'not-own-suggestion' | 'fixed-author' | 'not-direct' | 'stale-revert' | 'no-inverse' | 'break-in-container' | 'single-line-control' | 'paragraphs-in-link' | 'no-paragraph-before' | 'no-paragraph-after' | 'hidden-target' | 'not-paragraph-start' | 'not-in-table' | 'not-in-link' | 'unknown-control' | 'link-not-plain' | 'control-without-properties' | 'move-of-suggestion' | 'move-of-container' | 'move-of-prompt' | 'move-into-itself' | 'others-in-row' | 'comment-without-range' | 'note-outside-body' | 'engine-refused' | 'name-taken' | 'foreign-resource' | 'missing-blob' | 'not-a-section' | 'not-one-field' | 'untracked-only' | 'locked' | 'not-covered';
 
 // @public
 export interface OrderedRefuseMessage {
@@ -2420,6 +2458,7 @@ export interface OrderedRetainedPrompt {
     readonly inline: boolean;
     readonly name: string;
     readonly nodes: readonly OoxmlNode[];
+    readonly owner: string;
 }
 
 // @public
@@ -2446,6 +2485,7 @@ export interface OrderedRevisionIds {
     readonly attributesByRole: Map<string, readonly OoxmlAttribute[]>;
     readonly byRole: Map<string, string>;
     readonly fileIds: Set<string>;
+    readonly reattributed: Map<string, OrderedAttribution>;
 }
 
 // @public
@@ -2466,6 +2506,15 @@ export class OrderedRoom {
     get order(): number;
     orderOf(id: string): number | undefined;
     submit(actor: OrderedActor, batch: unknown): OrderedSubmitResult;
+}
+
+// @public
+export interface OrderedRoomClose {
+    readonly bytes: Uint8Array;
+    readonly compaction: OrderedCompaction;
+    readonly order: number;
+    readonly sha256: string;
+    readonly wordBase: OrderedWordBase;
 }
 
 // @public
@@ -2589,7 +2638,9 @@ export interface OrderedSectionRecord {
     readonly kind: 'sectionOp';
     // (undocumented)
     readonly op: OrderedSectionOp;
+    readonly over?: readonly string[];
     readonly replaced?: string;
+    readonly replacedEarlier?: readonly string[];
     // (undocumented)
     readonly seq: number;
     // (undocumented)
@@ -2911,6 +2962,12 @@ export interface OrderedTransport {
 }
 
 // @public
+export interface OrderedTyper {
+    readonly namespace: string;
+    readonly person: OrderedPerson;
+}
+
+// @public
 export interface OrderedUndoRecord {
     // (undocumented)
     readonly steps: readonly OrderedUndoStep[];
@@ -2934,6 +2991,9 @@ export interface OrderedUnitRange {
     readonly story: string;
     readonly to: number;
 }
+
+// @public
+export function orderedUnitTyper(doc: OrderedDocument, item: OrderedItem, offset: number): OrderedTyper | null;
 
 // @public
 export interface OrderedValidateOptions {
@@ -3017,10 +3077,23 @@ export interface OrderedWithin {
 }
 
 // @public
+export interface OrderedWordBase {
+    readonly sha256: string;
+    readonly size: number;
+}
+
+// @public
+export interface OrderedWordBaseBytes extends OrderedWordBase {
+    readonly bytes: Uint8Array;
+}
+
+// @public
 export interface OrderedWordFile {
     readonly base: OoxmlPackage;
     // (undocumented)
     readonly document: OrderedDocument;
+    readonly order?: number;
+    readonly wordBase: OrderedWordBaseBytes;
 }
 
 // @public
@@ -3033,7 +3106,7 @@ export class OrderedWordFileError extends Error {
 export interface OrderedWordFileOptions {
     readonly file: number;
     readonly limits?: OoxmlPackageLimits;
-    readonly load?: Omit<OrderedLoadOptions, 'file' | 'placeholders' | 'persons' | 'commentPersons'>;
+    readonly load?: Omit<OrderedLoadOptions, 'file' | 'placeholders'>;
 }
 
 // @public
@@ -3184,7 +3257,7 @@ export function validateOrderedStampedChange(value: unknown, options?: OrderedVa
 export function withOrderedUndoRecord<T>(doc: OrderedDocument, edit: () => T): OrderedUndoRecorded<T>;
 
 // @public
-export function writeOrderedCheckpoint(doc: OrderedDocument, base: OoxmlPackage, options: OrderedPackageWriteOptions): Promise<void>;
+export function writeOrderedCheckpoint(doc: OrderedDocument, base: OoxmlPackage, options: OrderedCheckpointWriteOptions): Promise<void>;
 
 // @public
 export function writeOrderedPackage(doc: OrderedDocument, base: OoxmlPackage, options: OrderedPackageWriteOptions & OrderedPackageCommentOptions): Promise<void>;

@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A move of an object copied its text box as it showed, with every pending revision in it, and the copy's text box read each revision as the move's own. So another person's pending change in the text box went into the mover's suggestion under the mover's name: a reject of it left the copy changed, and an accept of the move first left it on no card. A party's deletion of the object wrapped another person's pending insertion or deletion in its text box, and an accept of it took that change away undecided.",
+  "after": "A move of an object whose text box shows a pending suggestion is refused by name (move-of-suggestion), for every person, as a move of words a suggestion holds is; once the suggestion is decided or taken back, the object moves and its copy holds no change. A party's deletion of an object whose text box shows another person's pending insertion or deletion is refused as nested. A pending format or paragraph change there does not refuse the deletion, as for words.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. A log replays with the new rule, so a move of such an object that an earlier build accepted is refused on replay, with the changes that depend on it. Only that refusal and the policy verdict of such a deletion change.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/move-text-box-suggestion.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-text-box-object-over-suggestion.test.ts"
+  ],
+  "changeset": "ordered-text-box-object-moves",
+  "migration": null
+}

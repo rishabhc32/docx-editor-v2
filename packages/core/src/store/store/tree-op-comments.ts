@@ -243,12 +243,15 @@ function coincidentInsertIndex(
  * Where a zero-width range marker goes at a model offset: the run straddling the offset is
  * split first, then the offset is located the way the paragraph offset authority measures it.
  * Shared by comment and bookmark markers, which are the same class of `EG_RangeMarkupElements`.
+ * `within` names a container of the paragraph to locate the offset in, so the marker stays in
+ * it; an offset outside it is `offset-out-of-range`.
  */
 export function markerSiteAt(
   part: OoxmlPart,
   paragraph: OoxmlParagraphNode,
   offset: number,
-  options?: EditOptions
+  options?: EditOptions,
+  within: string = paragraph.id
 ):
   | {
       readonly ok: true;
@@ -261,7 +264,11 @@ export function markerSiteAt(
   if (!split.ok) return { ok: false, reason: split.reason };
   const reloaded = findNode(split.part, paragraph.id);
   if (!reloaded || reloaded.kind !== 'paragraph') return { ok: false, reason: 'tree-invariant' };
-  const at = locateOffset(reloaded, reloaded, offset, 0);
+  const container = within === paragraph.id ? reloaded : findNode(split.part, within);
+  const at =
+    container && container.kind !== 'textValue'
+      ? locateOffset(reloaded, container, offset, 0)
+      : null;
   if (!at) return { ok: false, reason: 'offset-out-of-range' };
   return { ok: true, part: split.part, containerId: at.containerId, index: at.index };
 }

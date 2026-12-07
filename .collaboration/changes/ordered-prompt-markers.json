@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The load read a file's zero-length markers inside an inline control's prompt, such as another person's comment end and reference, as part of the prompt. Typed words or a value that replaced the prompt hid them, and an accept removed them for good.",
+  "after": "Only the prompt's units are the prompt, as in a block control's prompt, so the markers stay beside the new words and survive a decision both ways, an undo, and a save and reopen.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy loads the file and applies the change log with the same code version, so the copies agree. A checkpoint keeps the item flags it was saved with, so a room opened from an earlier checkpoint keeps the earlier reading. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/prompt-comment-markers.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-controls-prompt-others.test.ts"
+  ],
+  "changeset": "ordered-prompt-markers",
+  "migration": null
+}

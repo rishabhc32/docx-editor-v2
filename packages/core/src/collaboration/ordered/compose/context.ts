@@ -1,8 +1,8 @@
 // What one compose knows and keeps: the document, the story, the options, the ids it placed,
 // and how each item reads in this drawing (gone, struck, inserted).
 
+import { inlineTextOf } from '../../../store/package/content-control-nodes.ts';
 import type { OoxmlAttribute, OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.ts';
-import { revisionAttributes } from '../../../store/store/tree-op-tracked.ts';
 import { cloneWithNewIds } from '../../../store/store/tree-op-nodes.ts';
 import {
   insertedPending,
@@ -13,17 +13,19 @@ import {
   statusOf,
 } from '../model/document.ts';
 import { textBoxHostOf } from '../model/text-boxes.ts';
-import { revisionIdFor, seededAttributes } from '../model/revision-ids.ts';
+import { revisionIdFor, revisionMarkOf } from '../model/revision-ids.ts';
 import { withAttributes } from '../ooxml-nodes.ts';
 import type {
   OrderedAttribution,
   OrderedDocument,
+  OrderedFormatRecord,
   OrderedItem,
   OrderedItemAddress,
+  OrderedPropertyRecord,
   OrderedStory,
   OrderedSuggestionStatus,
 } from '../model/types.ts';
-import type { RemovedColumns } from './table-columns.ts';
+import type { JoinedGrid, RemovedColumns } from './table-columns.ts';
 
 /** How to draw. @public */
 export interface OrderedComposeOptions {
@@ -31,6 +33,25 @@ export interface OrderedComposeOptions {
   readonly rebuild?: boolean;
   /** `show` (default): pending suggestions as Word revisions. `reject`: as if all rejected. */
   readonly pending?: 'show' | 'reject';
+}
+
+/** How one compose draws: the public options, and the engine's own. */
+export interface ComposeOptions extends OrderedComposeOptions {
+  /**
+   * Set for a decision's check: the story draws only the top-level blocks that hold one of these
+   * items or a move, and the block after each (`compose/region.ts`).
+   */
+  readonly region?: ReadonlySet<OrderedItem>;
+  /**
+   * Set when a decision writes its tables into the items (`change/settle-columns.ts`): the
+   * suggestions decided now, whose decision joins a table's grid (`decisionOn`).
+   */
+  readonly settling?: ReadonlySet<string>;
+  /**
+   * Set when the caller takes only the part (a package, a publish, an open's check): the view's
+   * paragraphs list no units, which are most of what a drawing makes.
+   */
+  readonly partOnly?: boolean;
 }
 
 /** One shown unit of a paragraph's view. @public */
@@ -70,6 +91,8 @@ export interface OrderedRetainedPrompt {
   readonly inline: boolean;
   /** The control's content as it showed the prompt. */
   readonly nodes: readonly OoxmlNode[];
+  /** The story part that showed the prompt, whose relationships its nodes name. */
+  readonly owner: string;
 }
 
 /**
@@ -80,32 +103,37 @@ export interface OrderedRetainedPrompt {
 export interface DrawnTakeover {
   /** The suggestion the record was taken from. */
   readonly replaced: string;
+  /** The suggestions it was taken from before `replaced`, oldest first. */
+  readonly earlier: readonly string[];
   readonly before: readonly OoxmlNode[];
   readonly after: readonly OoxmlNode[];
 }
 
-/** A change record a drawing wrote that holds records by takeover. */
+/** A change record a drawing wrote that holds records by takeover, or a record made over one. */
 export interface HeldTakeovers {
   /** The change record's local name: `rPrChange`, `pPrChange`, `tcPrChange`, ... */
   readonly record: string;
   readonly taken: readonly DrawnTakeover[];
+  /**
+   * The records drawn from its first pending one, when one of them was made over a pending
+   * record with no change record of its own (`over`: a direct write, a format on its author's
+   * own new words), in the order they apply.
+   */
+  readonly drawn?: readonly (OrderedFormatRecord | OrderedPropertyRecord)[];
 }
 
 /** Bookkeeping of a revision wrapper compose wrote. */
 export interface WrapperInfo {
-  /** The whole chain of wrappers, outer first: a move's range covers one chain. */
+  /** The whole chain of wrappers, outer first: neighbours with one chain join inside too. */
   readonly key: string;
-  /** The outer wrapper's kind and id: neighbours with one outer wrapper share it. */
+  /** The outer wrapper's kind, id and suggestion: neighbours with one outer wrapper share it. */
   readonly outer: string;
-  readonly suggestion: string;
-  /** A move's name, for its range markers. */
-  readonly move: string | null;
 }
 
 export class ComposeContext {
   readonly doc: OrderedDocument;
   readonly story: OrderedStory;
-  readonly options: OrderedComposeOptions;
+  readonly options: ComposeOptions;
   /** Ids of nodes this drawing placed: a second use of one node gets a copy with new ids. */
   readonly placed = new Set<string>();
   /** Run node ids this drawing gave (`runId`). */
@@ -120,7 +148,11 @@ export class ComposeContext {
   readonly decisionEmptied = new Set<string>();
   /** Controls a decision reached: their value record follows the text they show. */
   readonly reached: string[] = [];
-  /** Prompt units of controls that hold content now. */
+  /**
+   * Controls whose value record the words a reject took away stated: words of no value clear it.
+   */
+  readonly stale = new Set<string>();
+  /** Prompt units of controls that hold content now, and the controls those prompts held. */
   readonly hiddenPrompts = new Set<OrderedItem>();
   /** Open item spaces of the controls whose prompt is hidden. */
   readonly unprompted = new Set<string>();
@@ -134,10 +166,17 @@ export class ComposeContext {
    * block that keeps their prompt, even once it shows again.
    */
   readonly filledPrompts = new Set<string>();
+  /**
+   * Open item spaces of the controls whose own insertion hides their prompt (`ownFilled` in
+   * `paragraph.ts`): the engine keeps no glossary block for it.
+   */
+  readonly ownFilled = new Set<string>();
   /** Glossary blocks the caller must write for the prompts this drawing hides. */
   readonly prompts: OrderedRetainedPrompt[] = [];
   /** Tables whose removed cells this drawing took out, before and after (`table-columns.ts`). */
   readonly removedColumns: RemovedColumns[] = [];
+  /** Tables whose grid a decision in this drawing joined, before and after (`decisionOn`). */
+  readonly joinedGrids: JoinedGrid[] = [];
   /** The takeovers each change record this drawing wrote holds, by the record's node id. */
   readonly takeovers = new Map<string, HeldTakeovers>();
   readonly wrappers = new WeakMap<OoxmlNode, WrapperInfo>();
@@ -169,7 +208,7 @@ export class ComposeContext {
   constructor(
     doc: OrderedDocument,
     story: OrderedStory,
-    options: OrderedComposeOptions,
+    options: ComposeOptions,
     mint?: () => string
   ) {
     this.doc = doc;
@@ -241,19 +280,9 @@ export class ComposeContext {
     }
 
     const copy = cloneWithNewIds(node, this.mint);
-    const originals = this.takeovers.size > 0 ? ids.slice() : [];
     ids.length = 0;
     visit(copy);
     for (const id of ids) this.placed.add(id);
-
-    // A copy's change records hold the takeovers their originals did
-    for (const [k, original] of originals.entries()) {
-      const held = this.takeovers.get(original);
-      const id = ids[k];
-      if (held !== undefined && id !== undefined) {
-        this.takeovers.set(id, held);
-      }
-    }
 
     // cloneWithNewIds keeps the node's kind, so the copy is a T as the node is
     return copy as T;
@@ -262,7 +291,9 @@ export class ComposeContext {
   /** Whether the item shows nowhere in this drawing. */
   gone(item: OrderedItem): boolean {
     if (this.#objectGone || isHidden(this.doc, item)) return true;
-    if (item.prompt === true && this.hiddenPrompts.has(item)) return true;
+    if (this.hiddenPrompts.has(item)) {
+      return true;
+    }
 
     // A rejected Enter keeps the link or control it split in two (`isSplitEdge`)
     if (isSplitEdge(item)) return false;
@@ -271,44 +302,95 @@ export class ComposeContext {
 
   /**
    * Whether a decision on a suggestion took the unit away: a rejected insertion or an accepted
-   * deletion, not a direct edit (whose suggestion is accepted when made). A drawing as if every
-   * suggestion were rejected rejects the pending insertions.
+   * deletion, not a direct edit (whose suggestion is accepted when made): a unit a direct
+   * deletion took went then, whatever is decided on its insertion, and a fold keeps none of it.
+   * A drawing as if every suggestion were rejected rejects the pending insertions.
    */
   decidedAway(item: OrderedItem): boolean {
     if (item.gone || item.retracted || !this.gone(item)) return false;
-    if (this.options.pending === 'reject' && insertedPending(this.doc, item)) return true;
-    const decision = (suggestion: string, status: OrderedSuggestionStatus): boolean => {
-      const found = this.doc.suggestions.get(suggestion);
-      return found?.status === status && found.direct !== true;
-    };
-    if (item.by !== null && decision(item.by, 'rejected')) return true;
-    return item.dels.some((deleter) => decision(deleter, 'accepted'));
+    if (item.dels.some((deleter) => this.statusOf(deleter, 'direct') === 'accepted')) {
+      return false;
+    }
+
+    if (this.options.pending === 'reject' && insertedPending(this.doc, item)) {
+      return true;
+    }
+
+    if (this.statusOf(item.by, 'decision') === 'rejected') {
+      return true;
+    }
+
+    return item.dels.some((deleter) => this.statusOf(deleter, 'decision') === 'accepted');
   }
 
   /**
    * Whether the decisions so far change whether a unit reads as text, against the view with
-   * every suggestion pending. The engine updates a control's value record when they do.
+   * every suggestion pending. The engine updates a control's value record when they do. A
+   * prompt hides and shows with the content over it, which is no decision: typing over it
+   * writes no value record, in the engine too.
    */
   decided(item: OrderedItem): boolean {
-    if (item.gone || item.retracted) return false;
+    if (item.gone || item.retracted || item.prompt === true) {
+      return false;
+    }
 
     // A direct edit taken back (`revert`) decides nothing: the unit is as it was before it
     if (item.by !== null && this.revertedDirect(item.by)) return false;
     const before = !item.dels.some((deleter) => !this.revertedDirect(deleter));
     const now = !this.gone(item) && this.struckBy(item) === null;
-    return before !== now;
+    if (before === now) {
+      return false;
+    }
+
+    // A field's code, a field with no result or a picture reads as no text, as the engine reads it
+    if (item.kind === 'text') {
+      return item.instr !== true;
+    }
+
+    const nodes =
+      item.pieces?.map((piece) => piece.node) ?? (item.node === null ? [] : [item.node]);
+    return inlineTextOf(nodes) !== '';
   }
 
   /** A direct edit's suggestion its author took back. */
   revertedDirect(suggestion: string): boolean {
-    const found = this.doc.suggestions.get(suggestion);
-    return found?.direct === true && found.status === 'rejected';
+    return this.statusOf(suggestion, 'direct') === 'rejected';
+  }
+
+  /**
+   * The status of a suggestion that is a decision's (`decision`: a suggestion's, decided by an
+   * accept or a reject) or a direct edit's (`direct`: accepted when made, rejected when taken
+   * back); undefined when it is not of that kind.
+   */
+  statusOf(
+    suggestion: string | null,
+    kind: 'decision' | 'direct'
+  ): OrderedSuggestionStatus | undefined {
+    const found = suggestion === null ? undefined : this.doc.suggestions.get(suggestion);
+    return found !== undefined && (found.direct === true) === (kind === 'direct')
+      ? found.status
+      : undefined;
   }
 
   /** The suggestion that shows as striking the item: the first pending one (policy 1). */
   struckBy(item: OrderedItem): string | null {
     if (this.options.pending === 'reject') return null;
     return pendingDeleters(this.doc, item)[0] ?? null;
+  }
+
+  /**
+   * The words of a unit whose insertion a reject took away, as a control reads its text, or ''.
+   * A unit taken back before never was: the reject took nothing of it away.
+   */
+  rejectedWords(item: OrderedItem): string {
+    const rejected = this.statusOf(item.by, 'decision') === 'rejected';
+    const words = item.kind === 'text' && item.instr !== true;
+    return rejected && words && !item.gone && !item.retracted ? item.text : '';
+  }
+
+  /** Whether an accept decided the item's insertion: a suggestion's, not a direct edit's. */
+  acceptedInsertion(item: OrderedItem): boolean {
+    return this.statusOf(item.by, 'decision') === 'accepted';
   }
 
   /** The pending suggestion that shows as inserting the item, if its container does not. */
@@ -327,12 +409,7 @@ export class ComposeContext {
    * for that role when it had one, else the author, date and the file's other attributes.
    */
   revisionMark(suggestion: string, role: string): OoxmlAttribute[] {
-    const id = this.revisionId(suggestion, role);
-    const [idAttribute] = revisionAttributes(id, { author: '' });
-    const seeded = seededAttributes(this.doc, suggestion, role);
-    if (idAttribute && seeded) return [idAttribute, ...seeded];
-    const attribution = this.attribution(suggestion);
-    return [...revisionAttributes(id, attribution), ...(attribution.attributes ?? [])];
+    return revisionMarkOf(this.doc, suggestion, role);
   }
 
   /** Change records the engine wrote (`w:rPrChange`, ...) with the suggestion's mark for `role`. */
@@ -350,16 +427,21 @@ export class ComposeContext {
 
   /**
    * Keep the takeovers a drawn change record holds: `children` hold the record (a properties
-   * element's children), and `taken` the records it took over, as drawn.
+   * element's children), `taken` the records it took over, as drawn, and `drawn` its records when
+   * one was made over a pending one.
    */
-  keepTakeovers(children: readonly OoxmlNode[], taken: readonly DrawnTakeover[]): void {
-    if (taken.length === 0) {
+  keepTakeovers(
+    children: readonly OoxmlNode[],
+    taken: readonly DrawnTakeover[],
+    drawn?: readonly (OrderedFormatRecord | OrderedPropertyRecord)[]
+  ): void {
+    if (!holdsTakeovers(taken, drawn)) {
       return;
     }
 
     const record = children.find(isChangeRecord);
     if (record !== undefined) {
-      this.takeovers.set(record.id, { record: record.localName, taken });
+      this.takeovers.set(record.id, { record: record.localName, taken, drawn });
     }
   }
 
@@ -367,6 +449,12 @@ export class ComposeContext {
     return revisionIdFor(this.doc, suggestion, role);
   }
 }
+
+/** Whether a drawn change record holds records by takeover or records made over its own. */
+export const holdsTakeovers = (
+  taken: readonly DrawnTakeover[],
+  drawn: readonly (OrderedFormatRecord | OrderedPropertyRecord)[] | undefined
+): boolean => taken.length > 0 || drawn !== undefined;
 
 /** Whether a node is a change record: `w:rPrChange`, `w:pPrChange`, `w:tcPrChange`, ... */
 export const isChangeRecord = (node: OoxmlNode): node is OoxmlElement =>

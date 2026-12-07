@@ -7,11 +7,9 @@
 // `other-authors-row-change`), so no table record is taken over.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { strFromU8, unzipSync, zipSync } from 'fflate';
-import { openOrderedCheckpoint, openOrderedRoomFile } from '../../client/open.ts';
+import { openOrderedCheckpoint, openOrderedWordFile } from '../../client/open.ts';
 import type { OrderedLocalRoom } from '../../client/local-room.ts';
 import { writeOrderedCheckpoint } from '../../compose/checkpoint.ts';
-import { orderedPackageBytes } from '../../compose/package.ts';
 import { orderedReplacedSuggestions } from '../../compose/replaced.ts';
 import { decideOrdered } from '../../decide.ts';
 import { retractSuggestion } from '../../edits/retract.ts';
@@ -35,6 +33,7 @@ import {
 import { exec, select } from './format-harness.ts';
 import { reviewTestModule } from './review-module.ts';
 import { converged } from './tables-harness.ts';
+import { wordBaseOfFile } from '../word-bases.ts';
 import { docx, p, t } from '../word-fixtures.ts';
 
 afterEach(closeAll);
@@ -42,7 +41,6 @@ afterEach(closeAll);
 const review = reviewTestModule();
 const ANA: OrderedPerson = { id: 'id-ana-7f3c', name: 'Ana', org: 'Acme' };
 const OLGA: OrderedPerson = { id: 'id-olga-2b9e', name: 'Olga', org: 'Lexcorp' };
-const MANIFEST = 'ordered-checkpoint.json';
 
 /** Two paragraphs and the body's own section, as Word writes a new document's. */
 const SOURCE = docx(
@@ -53,7 +51,7 @@ const SOURCE = docx(
     ' w:footer="720" w:gutter="0"/></w:sectPr>'
 );
 
-/** The room's Word file number: a reopen in the same room uses it, the next room 1. */
+/** The room's file number: a reopen in the same room uses it, the next room 1. */
 const FILE = 3;
 
 type Step = (person: Person) => void;
@@ -124,14 +122,18 @@ async function steps(room: OrderedLocalRoom, ...turns: [Person, Step][]): Promis
   }
 }
 
+/** A checkpoint's document, opened as file `file` with the room's base it names. */
+const reopenedDocument = (
+  checkpoint: Uint8Array,
+  file: number,
+  wordBase = wordBaseOfFile(SOURCE)
+) => openOrderedCheckpoint(checkpoint, { file, wordBase }).document;
+
 /** The room's document as a checkpoint. */
 async function checkpointOf(room: OrderedLocalRoom, file = SOURCE): Promise<Uint8Array> {
-  const { base } = openOrderedRoomFile(file, { file: FILE });
+  const { base } = openOrderedWordFile(file, { file: FILE });
   const chunks: Uint8Array[] = [];
   await writeOrderedCheckpoint(room.room.document, base, {
-    media: async (sha256) => {
-      throw new Error(`no media is read: ${sha256}`);
-    },
     write: async (chunk) => {
       chunks.push(chunk);
     },
@@ -221,7 +223,7 @@ describe('a suggestion that took a party’s records keeps them across a close',
       // The same room, and the next room's file 1
       const checkpoint = await checkpointOf(room);
       for (const file of [FILE, 1]) {
-        const reopened = openOrderedCheckpoint(checkpoint, { file }).document;
+        const reopened = reopenedDocument(checkpoint, file);
         expect(held(reopened)).toEqual(held(live));
         expect(replacedBy(reopened)).toEqual(replacedBy(live));
         expect(shown(reopened)).toEqual(shown(live));
@@ -238,7 +240,10 @@ describe('a suggestion that took a party’s records keeps them across a close',
       expect(held(room.room.document).records.filter((r) => r.includes('Olga'))).toEqual([]);
 
       // The next room's pages read the same; the organiser takes it back there too
-      const next = localRoom(checkpoint, { policy: suggestionsOnlyPolicy() });
+      const next = localRoom(checkpoint, {
+        policy: suggestionsOnlyPolicy(),
+        wordBase: wordBaseOfFile(SOURCE),
+      });
       const page = await join(next, 'Olga', {
         person: OLGA,
         wordFile: checkpoint,
@@ -266,7 +271,7 @@ describe('a suggestion that took a party’s records keeps them across a close',
       const log = room.room.joinSnapshot(0);
       const liveCopy = () =>
         new OrderedRoom({
-          document: openOrderedRoomFile(SOURCE, { file: FILE }).document,
+          document: openOrderedWordFile(SOURCE, { file: FILE }).document,
           applyChange: realApply,
           policy: suggestionsOnlyPolicy(),
           now: () => 0,
@@ -297,7 +302,7 @@ describe('a suggestion that took a party’s records keeps them across a close',
             return { outcomes, held: held(doc), shown: shown(doc) };
           };
           const expected = decide(liveCopy());
-          const reopened = openOrderedCheckpoint(checkpoint, { file: FILE }).document;
+          const reopened = reopenedDocument(checkpoint, FILE);
           expect({ first: first.name, decisions, ...decide(reopened) }).toEqual({
             first: first.name,
             decisions,
@@ -325,12 +330,10 @@ describe('the records of a takeover', () => {
       [{ property: 'bold', value: 'true' }],
       [{ property: 'underline', value: 'single' }],
     ]);
-    const checkpoint = await checkpointOf(room);
-    const manifest = JSON.parse(strFromU8(unzipSync(checkpoint)[MANIFEST] ?? new Uint8Array()));
 
-    // Olga's one `w:id` marks the paragraph mark first, then "The", " fees ", "are" and " below."
-    expect(manifest.takeovers.map((t: { occurrence: number }) => t.occurrence)).toEqual([1, 3]);
-    const reopened = openOrderedCheckpoint(checkpoint, { file: 1 }).document;
+    // Olga's one `w:id` marks the paragraph mark first, then "The", " fees ", "are" and " below.":
+    // the second and the fourth record hold a takeover
+    const reopened = reopenedDocument(await checkpointOf(room), 1);
     expect(held(reopened)).toEqual(held(live));
     expect(replacedBy(reopened)).toEqual(replacedBy(live));
   });
@@ -355,9 +358,7 @@ describe('the records of a takeover', () => {
     ]);
     const checkpoint = await checkpointOf(room);
     for (const file of [FILE, 1]) {
-      expect(replacedBy(openOrderedCheckpoint(checkpoint, { file }).document)).toEqual(
-        replacedBy(live)
-      );
+      expect(replacedBy(reopenedDocument(checkpoint, file))).toEqual(replacedBy(live));
     }
   });
 
@@ -380,9 +381,7 @@ describe('the records of a takeover', () => {
       ],
     ]);
     const checkpoint = await checkpointOf(room);
-    expect(replacedBy(openOrderedCheckpoint(checkpoint, { file: 1 }).document)).toEqual(
-      replacedBy(live)
-    );
+    expect(replacedBy(reopenedDocument(checkpoint, 1))).toEqual(replacedBy(live));
   });
 
   test('a taken record that writes the italic already there names it once', async () => {
@@ -403,9 +402,7 @@ describe('the records of a takeover', () => {
       ],
     ]);
     const checkpoint = await checkpointOf(room);
-    expect(replacedBy(openOrderedCheckpoint(checkpoint, { file: 1 }).document)).toEqual(
-      replacedBy(live)
-    );
+    expect(replacedBy(reopenedDocument(checkpoint, 1))).toEqual(replacedBy(live));
   });
 
   test('each run of a field gives the party’s format back after a reopen', async () => {
@@ -421,7 +418,7 @@ describe('the records of a takeover', () => {
     // "Page " and the field's one unit
     await steps(room, [ana, toggle('bold', 0, 6)], [olga, toggle('italic', 0, 6)]);
     const checkpoint = await checkpointOf(room, file);
-    const reopened = openOrderedCheckpoint(checkpoint, { file: FILE }).document;
+    const reopened = reopenedDocument(checkpoint, FILE, wordBaseOfFile(file));
     expect(held(reopened)).toEqual(held(room.room.document));
     expect(shown(reopened)).toEqual(shown(room.room.document));
 
@@ -446,69 +443,9 @@ describe('the records of a takeover', () => {
     ]);
     const checkpoint = await checkpointOf(room);
     for (const file of [FILE, 1]) {
-      const reopened = openOrderedCheckpoint(checkpoint, { file }).document;
+      const reopened = reopenedDocument(checkpoint, file);
       expect(held(reopened)).toEqual(held(live));
       expect(replacedBy(reopened)).toEqual(replacedBy(live));
-    }
-  });
-
-  test('a manifest whose takeovers do not read or do not fit the file is refused', async () => {
-    const { room, ana, olga } = await people();
-    await steps(room, [ana, toggle('bold')], [olga, toggle('italic')]);
-    const checkpoint = await checkpointOf(room);
-    const entries = unzipSync(checkpoint);
-    const manifest = JSON.parse(strFromU8(entries[MANIFEST] ?? new Uint8Array()));
-    const [takeover] = manifest.takeovers;
-    const cases = [
-      { ...manifest, takeovers: [{ ...takeover, occurrence: 1 }] },
-      { ...manifest, takeovers: [{ ...takeover, id: '1' }] },
-      { ...manifest, takeovers: [{ ...takeover, record: 'pPrChange' }] },
-      { ...manifest, takeovers: [{ ...takeover, record: 'w:rPrChange' }] },
-      { ...manifest, takeovers: [takeover, takeover] },
-      { ...manifest, takeovers: [{ ...takeover, taken: [] }] },
-      {
-        ...manifest,
-        takeovers: [{ ...takeover, taken: [{ ...takeover.taken[0], suggestion: 1 }] }],
-      },
-      {
-        ...manifest,
-        takeovers: [{ ...takeover, taken: [{ ...takeover.taken[0], properties: '<w:pPr/>' }] }],
-      },
-      {
-        ...manifest,
-        takeovers: [{ ...takeover, taken: [{ ...takeover.taken[0], properties: '<!DOCTYPE x>' }] }],
-      },
-      { ...manifest, suggestions: [{ ...manifest.suggestions[0], person: { id: 'x' } }] },
-      { ...manifest, suggestions: [{ ...manifest.suggestions[0], author: 'Other' }] },
-      {
-        ...manifest,
-        suggestions: [
-          {
-            ...manifest.suggestions[0],
-            attributes: [{ namespace: 'urn:x', name: 'a b', value: '1' }],
-          },
-        ],
-      },
-      { ...manifest, suggestions: [] },
-    ];
-    for (const changed of cases) {
-      entries[MANIFEST] = new TextEncoder().encode(JSON.stringify(changed));
-      expect(() => openOrderedCheckpoint(zipSync(entries), { file: 1 })).toThrow(
-        'checkpoint-manifest'
-      );
-    }
-  });
-
-  test('exports write the Word file only: the checkpoint’s Word parts are the same', async () => {
-    const { room, ana, olga } = await people();
-    await steps(room, [ana, toggle('bold')], [olga, toggle('italic')]);
-    const { base } = openOrderedRoomFile(SOURCE, { file: FILE });
-    const exported = unzipSync(orderedPackageBytes(room.room.document, base));
-    const checkpoint = unzipSync(await checkpointOf(room));
-    expect(Object.keys(checkpoint)).toEqual([...Object.keys(exported), MANIFEST]);
-    for (const [entry, bytes] of Object.entries(exported)) {
-      const same = Buffer.compare(bytes, checkpoint[entry] ?? new Uint8Array());
-      expect({ entry, same }).toEqual({ entry, same: 0 });
     }
   });
 });

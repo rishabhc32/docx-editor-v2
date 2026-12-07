@@ -31,6 +31,8 @@ import type { OrderedItemAddress } from './types.ts';
  *   decision accepted or rejected).
  * - `stale-revert`: a revert of a direct edit that is already taken back (or already made
  *   again).
+ * - `no-inverse`: a revert that has no exact inverse: it would leave words before a block with no
+ *   paragraph (`others-words`), which another person put in a paragraph the direct edit made.
  * - `break-in-container`: Enter in an inline control's prompt, or where the characters on its two
  *   sides share no container (Enter inside a link or a control splits it).
  * - `single-line-control`: Enter in a control that holds one line (a plain text control without
@@ -42,13 +44,16 @@ import type { OrderedItemAddress } from './types.ts';
  * - `no-paragraph-after`: a join of the last paragraph of a story with the next one.
  * - `hidden-target`: a change names a paragraph mark, a table, a row, a cell, a control or a
  *   link that no longer shows (it was joined, rejected or taken back), or a place in a text box
- *   or a note that no longer shows; or a decision names a suggestion only in such a note.
+ *   or a note that no longer shows, or in one of Word's own notes (a separator or a continuation
+ *   notice), which the editor does not show to edit; or a decision names a suggestion only in
+ *   such a note.
  * - `not-paragraph-start`: a join at a place that is not the start of a paragraph.
  * - `not-in-table`, `not-in-link`, `unknown-control`: a place outside what the edit changes.
  * - `link-not-plain`: a link target change on a link that holds more than text of one format.
  * - `control-without-properties`: a control value on a control with no `w:sdtPr`.
  * - `move-of-suggestion`, `move-of-container`, `move-of-prompt`, `move-into-itself`: a move of
- *   text another suggestion holds, of a container's edge, of a prompt, or into itself.
+ *   text a suggestion holds (inserted, struck, or under a pending format record), of a
+ *   container's edge, of a prompt, or into itself.
  * - `others-in-row`: taking back a row or a note that holds another author's change.
  * - `comment-without-range`: a reply to a thread whose first comment has no whole range in a
  *   story: the reply's range has nowhere to sit.
@@ -65,7 +70,9 @@ import type { OrderedItemAddress } from './types.ts';
  *   separator inside a link or another inline container, or a result that crosses a
  *   container's edge. No copy could compose the result.
  * - `untracked-only`: a suggestion of a change Word cannot track (a picture's size, crop,
- *   position, wrap, rotation, alt text, locks, link or image): only a direct edit makes it.
+ *   position, wrap, rotation, alt text, locks, link or image), or one that inserts or strikes a
+ *   simple field with no result, whose mark the Word file has no place for: only a direct edit
+ *   makes it.
  * - `locked`: a content control's lock (`w:lock`, ECMA-376 Part 1 §17.5.2.23) forbids the
  *   change, as the engine's `locked` does: an edit of the content of a `contentLocked` or
  *   `sdtContentLocked` control (a control inside one too), or the removal of an `sdtLocked` or
@@ -97,6 +104,7 @@ export type OrderedRefusalReason =
   | 'fixed-author'
   | 'not-direct'
   | 'stale-revert'
+  | 'no-inverse'
   | 'break-in-container'
   | 'single-line-control'
   | 'paragraphs-in-link'

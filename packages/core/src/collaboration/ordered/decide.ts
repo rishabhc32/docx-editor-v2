@@ -1,22 +1,27 @@
-// Decisions and review cards. A decision only changes statuses, so any set of decisions gives
-// one document in every order. A card is what one decision applies to (`joinsAt` in card-of.ts).
+// Decisions and review cards. A decision changes statuses, and writes what it changed into the
+// items as the room's does (`change/apply-decide.ts`). A card is what one decision applies to
+// (`joinsAt` in card-of.ts).
 
 import {
   authorOf,
   CardRead,
   cardFrom,
   changers,
-  inserter,
+  holdersOf,
+  insertionBeside,
   isCardUnit,
+  joinedOverBreak,
   joinsInsertion,
   noCardRefusal,
   orderedCardOf,
   ownContainer,
+  sameRun,
   startsRow,
   type OrderedCard,
 } from './card-of.ts';
-import { isHidden, isPending, oneMaker } from './model/document.ts';
-import { setStatus } from './model/mutations.ts';
+import { decideCard } from './change/apply-decide.ts';
+import { orderedChangeId, orderedIdMinter } from './change/ids.ts';
+import { inserter, isHidden, isPending, oneMaker } from './model/document.ts';
 import { OrderedRefusal } from './model/refusal.ts';
 import type { OrderedDocument, OrderedItem, OrderedStory } from './model/types.ts';
 
@@ -82,7 +87,7 @@ export function orderedCards(doc: OrderedDocument): OrderedCard[] {
   const read = new CardRead(doc);
   for (const story of doc.stories.values()) {
     const units = cardUnits(read, story, groups);
-    joinNeighbours(read, units, groups);
+    joinNeighbours(read, story, units, groups);
     joinRunsInside(doc, units, groups);
   }
 
@@ -100,8 +105,9 @@ export function orderedCards(doc: OrderedDocument): OrderedCard[] {
 
 /**
  * The units of a story a card can sit on. Cards are read from what shows now: items hidden for
- * good, and the notes left out with their references, are passed over, as a saved and reopened
- * file has none of them, so a card is the same live and after a reopen.
+ * good, the notes left out with their references and the text boxes gone with their objects are
+ * passed over, as a saved and reopened file has none of them, so a card is the same live and
+ * after a reopen.
  */
 function cardUnits(read: CardRead, story: OrderedStory, groups: Groups): OrderedItem[] {
   const doc = read.doc;
@@ -127,9 +133,15 @@ function cardUnits(read: CardRead, story: OrderedStory, groups: Groups): Ordered
   return units;
 }
 
-/** Joins on one unit and on two units side by side (joins 1, 2 and 4). */
-function joinNeighbours(read: CardRead, units: readonly OrderedItem[], groups: Groups): void {
+/** Joins on one unit and on two units side by side (joins 1, 2, 4, 5 and 6). */
+function joinNeighbours(
+  read: CardRead,
+  story: OrderedStory,
+  units: readonly OrderedItem[],
+  groups: Groups
+): void {
   const doc = read.doc;
+  const object = read.objectOf(story);
   for (const [k, item] of units.entries()) {
     const by = inserter(doc, item);
     if (by !== null) {
@@ -142,12 +154,22 @@ function joinNeighbours(read: CardRead, units: readonly OrderedItem[], groups: G
       groups.join(own, by);
     }
 
-    for (const id of changers(doc, item)) {
+    const changed = changers(doc, item);
+    for (const id of changed) {
       groups.track(id);
 
       // A change on another person's pending insertion joins its card
       if (by !== null && !oneMaker(doc, id, by) && joinsInsertion(read, item, id, by)) {
         groups.join(by, id);
+      }
+    }
+
+    // A revision inside another of its author's, which the engine decides with it
+    for (const id of isPending(doc, item.by) ? [item.by, ...changed] : changed) {
+      for (const holder of holdersOf(read, item, id, object)) {
+        if (oneMaker(doc, holder, id)) {
+          groups.join(holder, id);
+        }
       }
     }
 
@@ -157,29 +179,44 @@ function joinNeighbours(read: CardRead, units: readonly OrderedItem[], groups: G
     }
 
     // A deletion next to an insertion by the same author: one card
-    const nextBy = inserter(doc, next);
     for (const deleter of item.dels) {
-      if (isPending(doc, deleter) && nextBy !== null && oneMaker(doc, deleter, nextBy)) {
+      const nextBy = insertionBeside(doc, deleter, next);
+      if (nextBy !== null) {
         groups.join(deleter, nextBy);
       }
     }
 
     for (const deleter of next.dels) {
-      if (isPending(doc, deleter) && by !== null && oneMaker(doc, deleter, by)) {
-        groups.join(by, deleter);
+      const beside = insertionBeside(doc, deleter, item);
+      if (beside !== null) {
+        groups.join(beside, deleter);
       }
+    }
+
+    // One person's insertion or deletion over a paragraph break: one card
+    for (const [a, b] of joinedOverBreak(doc, item, next)) {
+      groups.join(a, b);
     }
   }
 }
 
-/** Text typed between two units of another person's insertion joins that insertion's card. */
+/**
+ * Text one person typed between two units of another person's insertion joins that insertion's
+ * card (join 3, a run of one person's insertions: `sameRun`).
+ */
 function joinRunsInside(doc: OrderedDocument, units: readonly OrderedItem[], groups: Groups): void {
   for (let start = 0; start < units.length; ) {
     const head = units[start];
     const by = head ? inserter(doc, head) : null;
+    const run = new Set(by === null ? [] : [by]);
     let end = start + 1;
-    while (end < units.length && by !== null && inserter(doc, units[end] as OrderedItem) === by) {
-      end += 1;
+    for (; end < units.length && by !== null; end += 1) {
+      const id = inserter(doc, units[end] as OrderedItem);
+      if (!sameRun(doc, id, by)) {
+        break;
+      }
+
+      run.add(id);
     }
 
     const before = units[start - 1];
@@ -195,7 +232,9 @@ function joinRunsInside(doc: OrderedDocument, units: readonly OrderedItem[], gro
       outer !== by &&
       !oneMaker(doc, outer, by)
     ) {
-      groups.join(outer, by);
+      for (const id of run) {
+        groups.join(outer, id);
+      }
     }
 
     start = end;
@@ -227,12 +266,14 @@ function cardsOfGroups(doc: OrderedDocument, groups: Groups): OrderedCard[] {
 }
 
 /**
- * Decide the card that holds `suggestion`: every pending suggestion in it takes the status.
+ * Decide the card that holds `suggestion`, as the room's decision does (`decideCard`): every
+ * pending suggestion in it takes the status, and the items hold what the decision changed. A card
+ * the editor alone does not decide is refused with the engine's reason (`engine-refused`).
  * Returns the suggestions decided. A pending suggestion that shows nowhere is its own card, but
- * one only in a note whose references show nowhere is on no card and is refused
- * (`hidden-target`). The card is found from the suggestion's own items (`orderedCardOf`), so a
- * decision costs what its card holds. Inside an open undo record, the record takes the decision
- * back.
+ * one only in a note whose references show nowhere or in a text box whose object went is on no
+ * card and is refused (`hidden-target`). The card is found from the suggestion's own items
+ * (`orderedCardOf`), so a decision costs what its card holds. Inside an open undo record, the
+ * record takes the decision back.
  *
  * @public
  */
@@ -246,13 +287,9 @@ export function decideOrdered(
   if (found.status !== 'pending') throw new OrderedRefusal('not-pending', suggestion);
   const card = orderedCardOf(doc, suggestion);
   if (card === null) throw noCardRefusal(suggestion);
-  const members = card.suggestions;
   const status = decision === 'accept' ? 'accepted' : 'rejected';
-  for (const id of members) {
-    if (isPending(doc, id)) {
-      setStatus(doc, id, status);
-    }
-  }
 
-  return members;
+  // As the room's decision: one change id per decision, from the creation counter it moves
+  const ids = orderedIdMinter(orderedChangeId('decide', doc.counters.seq + 1));
+  return decideCard(doc, card, status, ids);
 }

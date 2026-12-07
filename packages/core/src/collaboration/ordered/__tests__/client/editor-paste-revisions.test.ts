@@ -23,6 +23,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -69,7 +70,9 @@ const checked = (room: Room, people: readonly Person[]) => {
 
 /** The room's saved main document part. */
 function savedBody(room: Room): string {
-  const pkg = readOoxmlPackage(orderedPackageBytes(room.room.document, packageOf(FILE)));
+  const pkg = readOoxmlPackage(
+    orderedPackageBytes(room.room.document, packageOf(FILE), roomMedia(room))
+  );
   if (!pkg.ok) throw new Error('the saved file does not open');
   return serializeOoxmlPart(pkg.package.parts.get('/word/document.xml')!);
 }
@@ -116,7 +119,7 @@ describe("a paste that holds another person's tracked changes, in an ordered roo
       expect(xml).toMatch(/<w:b\/><\/w:rPr><w:t>formatted<\/w:t>/);
     }
     expect(savedBody(room)).not.toContain('Cara');
-    checkSaveAndLoad(room.room.document, 'paste with changes', packageOf(FILE));
+    checkSaveAndLoad(room.room.document, 'paste with changes', packageOf(FILE), roomMedia(room));
 
     expect(olive.handle.session.undo()).toBe(true);
     await settle(16);
@@ -146,7 +149,12 @@ describe("a paste that holds another person's tracked changes, in an ordered roo
     expect(xml).toMatch(/<w:b\/><\/w:rPr><w:t>formatted<\/w:t>/);
     expect(editorTexts(olive)[1]).toBe('Start inserted formatted end.');
     expect(savedBody(room)).not.toContain('Cara');
-    checkSaveAndLoad(room.room.document, 'party paste with changes', packageOf(FILE));
+    checkSaveAndLoad(
+      room.room.document,
+      'party paste with changes',
+      packageOf(FILE),
+      roomMedia(room)
+    );
 
     const [card] = cards(olive);
     if (card === undefined) throw new Error('no card');

@@ -109,3 +109,76 @@ for (const action of ['accept', 'reject'] as const) {
     expect(serializeOoxmlPart(applied.part)).toContain(`w:cell${kind === 'ins' ? 'Ins' : 'Del'}`);
   });
 }
+
+// A removed cell gives its width to the cell before it. When that cell is another author's
+// pending new or struck cell, its insertion or deletion stays its own decision, as Word decides
+// each `w:cellIns` and `w:cellDel` alone: one author's column is decided while the other's stays
+// pending
+const tc = (width: number, marker = '') =>
+  `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${marker}</w:tcPr><w:p/></w:tc>`;
+const ins = (author: string, id: number) => `<w:cellIns w:author="${author}" w:id="${id}"/>`;
+const del = (author: string, id: number) => `<w:cellDel w:author="${author}" w:id="${id}"/>`;
+for (const [name, action, cells, author, widths] of [
+  [
+    'reject: a new cell gives its width to another author’s new cell',
+    'reject',
+    [tc(750), tc(750, ins('Ben', 1)), tc(1500, ins('Ana', 2)), tc(3000)],
+    'Ana',
+    [750, 2250, 3000],
+  ],
+  [
+    'reject: a new cell before another author’s new cell gives its width to the cell before',
+    'reject',
+    [tc(750), tc(750, ins('Ben', 1)), tc(1500, ins('Ana', 2)), tc(3000)],
+    'Ben',
+    [1500, 1500, 3000],
+  ],
+  [
+    'accept: a deleted cell gives its width to another author’s new cell',
+    'accept',
+    [tc(1500), tc(1500, ins('Ana', 2)), tc(3000, del('Ben', 1))],
+    'Ben',
+    [1500, 4500],
+  ],
+  [
+    'reject: a new cell gives its width to another author’s struck cell',
+    'reject',
+    [tc(3000), tc(1500, del('Ben', 1)), tc(1500, ins('Ana', 2))],
+    'Ana',
+    [3000, 3000],
+  ],
+  [
+    'accept: a deleted cell gives its width to another author’s struck cell',
+    'accept',
+    [tc(3000), tc(3000, del('Ana', 2)), tc(3000, del('Ben', 1))],
+    'Ben',
+    [3000, 6000],
+  ],
+] as const) {
+  test(name, () => {
+    const read = readOoxmlPart(
+      `<w:document xmlns:w="${W}"><w:body><w:tbl><w:tr>${cells.join('')}</w:tr></w:tbl><w:p/></w:body></w:document>`,
+      { name: '/word/document.xml', contentType: 'app/xml' }
+    );
+    if (!read.ok) throw new Error(read.reason);
+    const keys = revisionItemsOf(read.part)
+      .filter((item) => item.author === author)
+      .map(reviewItemKey);
+    const batch = planRevisionBatch(read.part, action, keys);
+    expect(batch.result.skipped).toEqual([]);
+    expect(batch.result.resolved).toHaveLength(1);
+    let part = read.part;
+    for (const op of batch.ops) {
+      const applied = applyTreeOp(part, op);
+      if (!applied.ok) throw new Error(applied.reason);
+      part = applied.part;
+    }
+    const xml = serializeOoxmlPart(part);
+    expect([...xml.matchAll(/<w:tcW [^>]*w:w="(\d+)"/g)].map((m) => Number(m[1]))).toEqual([
+      ...widths,
+    ]);
+    expect(revisionItemsOf(part).map((item) => item.author)).toEqual([
+      author === 'Ana' ? 'Ben' : 'Ana',
+    ]);
+  });
+}

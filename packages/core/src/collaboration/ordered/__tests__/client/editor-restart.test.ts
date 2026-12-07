@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { OrderedLocalRoom } from '../../client/local-room.ts';
 import type { OrderedTransport } from '../../client/transport.ts';
+import { orderedBlobHash } from '../../protocol/blobs.ts';
 import { decodeOrderedServerMessage, encodeOrderedServerMessage } from '../../protocol/codec.ts';
 import {
   caretAt,
@@ -24,7 +25,11 @@ import {
   surface,
   type Person,
 } from './editor-harness.ts';
+import { readWordBase, roomFileOf, wordBaseOfFile } from '../word-bases.ts';
+import { closeOrderedRoom } from '../../client/close.ts';
 import { createOrderedCollaboration } from '../../client/create.ts';
+import { openOrderedWordFile } from '../../client/open.ts';
+import { checkpointBytes } from '../fold-check.ts';
 import { testPerson } from '../test-persons.ts';
 
 afterEach(closeAll);
@@ -227,7 +232,8 @@ describe('connection and storage', () => {
         room: ROOM,
         code: `${CODE}-old`,
         identity: { actorId: 'ana', name: 'Ana' },
-        wordFile: async () => FILE,
+        roomFile: async () => roomFileOf(FILE),
+        wordBase: readWordBase,
         upload: room.uploader({
           person: testPerson('Ana'),
           suggests: true,
@@ -240,7 +246,7 @@ describe('connection and storage', () => {
     ).rejects.toThrow('reload: version');
   });
 
-  test('a Word file the host cannot read, or that does not open, ends the join by name', async () => {
+  test('a room file the host cannot read, or that does not open, ends the join by name', async () => {
     const room = localRoom();
     const login = {
       person: testPerson('Ana'),
@@ -249,13 +255,17 @@ describe('connection and storage', () => {
       readOnly: false,
       comments: true,
     };
-    const attempt = (wordFile: () => Promise<Uint8Array>) =>
+    const attempt = (
+      roomFile: () => Promise<Uint8Array>,
+      wordBase: (sha256: string) => Promise<Uint8Array> = readWordBase
+    ) =>
       createOrderedCollaboration({
         transport: room.transport(login),
         room: ROOM,
         code: CODE,
         identity: { actorId: 'ana', name: 'Ana' },
-        wordFile,
+        roomFile,
+        wordBase,
         upload: room.uploader(login),
         schedule: null,
       });
@@ -265,5 +275,83 @@ describe('connection and storage', () => {
     await expect(attempt(async () => new Uint8Array([1, 2, 3]))).rejects.toThrow(
       'cannot be opened'
     );
+
+    // The room's base the checkpoint names is read too, and must be the one it names
+    const { base } = openOrderedWordFile(FILE, { file: 1 });
+    const checkpoint = await checkpointBytes(room.room.document, base);
+    const offline = () => Promise.reject(new Error('offline'));
+    await expect(attempt(async () => checkpoint, offline)).rejects.toThrow('could not be read');
+    await expect(
+      attempt(
+        async () => checkpoint,
+        async () => FILE.slice(1)
+      )
+    ).rejects.toThrow('cannot be opened: checkpoint-base');
+  });
+
+  // A room's file keeps the spaces of its first Word file, so its own number is not the room's
+  test('a room past two closes: a page types and reconnects, and the room asks for no reload', async () => {
+    let file = FILE;
+    for (const number of [1, 2]) {
+      const room = localRoom(file, { file: number, wordBase: wordBaseOfFile(FILE) });
+      const ana = await join(room, 'Ana', { wordFile: file });
+      await key(ana, 0, ` Close ${number}.`);
+      converged(room, ana);
+      file = await checkpointBytes(room.room.document, openOrderedWordFile(FILE, { file: 1 }).base);
+      closeAll();
+    }
+
+    const room = localRoom(file, { file: 3, wordBase: wordBaseOfFile(FILE) });
+    const ana = await join(room, 'Ana', { wordFile: file });
+    await key(ana, 0, ' Typed.');
+    room.disconnect();
+    await settle();
+    ana.handle.session.reconnect();
+    await settle();
+    await key(ana, 0, ' Again.');
+    await settle();
+    converged(room, ana);
+    expect(editorTexts(ana)[0]).toBe('The fee is 100 USD. Close 1. Close 2. Typed. Again.');
+  });
+
+  // Design D14: after a close the room's file is the checkpoint alone, and each page reads the
+  // room's base it names by SHA-256 through the host's `wordBase` reader
+  test('two pages across a close read the base by its hash and go on as one room', async () => {
+    const first = localRoom(FILE, { wordBase: wordBaseOfFile(FILE) });
+    const ana = await join(first, 'Ana');
+    const ben = await join(first, 'Ben');
+    await key(ana, 0, ' Ana.');
+    await key(ben, 1, ' Ben.');
+    converged(first, ana, ben);
+    first.reloadAll('file');
+    await settle();
+    expect([ana, ben].map((person) => person.handle.session.status())).toEqual(['error', 'error']);
+
+    const { base } = openOrderedWordFile(FILE, { file: 1 });
+    const closed = closeOrderedRoom(first.room, base);
+    const stored = wordBaseOfFile(FILE);
+    expect(closed.wordBase).toEqual({ sha256: orderedBlobHash(stored), size: stored.byteLength });
+    closeAll();
+
+    const reads: string[] = [];
+    const wordBase = (sha256: string): Promise<Uint8Array> => {
+      reads.push(sha256);
+      return readWordBase(sha256);
+    };
+    const next = localRoom(closed.bytes, { file: 2 });
+    const pages = { wordFile: closed.bytes, wordBase };
+    const ana2 = await join(next, 'Ana', pages);
+    const ben2 = await join(next, 'Ben', pages);
+    expect(reads).toEqual([closed.wordBase.sha256, closed.wordBase.sha256]);
+    await key(ana2, 0, ' Again.');
+    next.disconnect(ben2.handle.session.namespace);
+    await settle();
+    await key(ben2, 1, ' Offline.');
+    ben2.handle.session.reconnect();
+    await settle();
+    converged(next, ana2, ben2);
+    expect(editorTexts(ana2)).toEqual(editorTexts(ben2));
+    expect(editorTexts(ana2)[0]).toBe('The fee is 100 USD. Ana. Again.');
+    expect(editorTexts(ben2)[1]).toEndWith(' Ben. Offline.');
   });
 });

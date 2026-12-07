@@ -3,16 +3,13 @@
 // the next edit goes. Bytes that are not a picture keep `invalid-media`.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import {
-  validateRasterHeader,
-  type ImageDecodePort,
-} from '../../../../store/package/image-resources.ts';
 import { ORDERED_RESOURCE_LIMITS } from '../../change/resources.ts';
 import { orderedBlobHash } from '../../protocol/blobs.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import { RED_PNG } from '../word-fixtures.ts';
 import {
   caretAt,
+  decodePort,
   closeAll,
   editorXml,
   FILE,
@@ -30,18 +27,6 @@ import { copiedSvgPicture } from './paste-harness.ts';
 afterEach(closeAll);
 
 const { mediaSize, svgSize } = ORDERED_RESOURCE_LIMITS;
-
-/** Decodes by the raster header, as the browser port does, without a browser. */
-const decodePort = (): ImageDecodePort => ({
-  async decode(bytes, mime) {
-    const header = validateRasterHeader(bytes, mime);
-    if (!header) {
-      throw new Error('not an image');
-    }
-
-    return { pixelWidth: header.pixelWidth, pixelHeight: header.pixelHeight, dpiX: 96, dpiY: 96 };
-  },
-});
 
 /** The organiser, and a party who adds the pictures. */
 async function room() {

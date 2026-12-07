@@ -18,6 +18,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -142,7 +143,7 @@ describe('Delete Table in an ordered room', () => {
     await settle();
     const base = readOoxmlPackage(FILE);
     if (!base.ok) throw new Error('no base');
-    const bytes = orderedPackageBytes(room.room.document, base.package);
+    const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
     expect(readOoxmlPackage(bytes).ok).toBe(true);
     const reopened = openOrderedWordFile(bytes, { file: 2 }).document;
     const pending = [...reopened.suggestions.values()].filter((s) => s.status === 'pending');

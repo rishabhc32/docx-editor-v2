@@ -1,0 +1,10 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy read the cell a party's new column takes its width from beside the named cell, in the named cell's row. In a table with merged cells the engine places the new cells by the first row's cell that covers the named cell's column, so the policy refused a column that took width only from the file's cells, and allowed one that halved another person's new cells. The host's check allows the first and refuses the second.",
+  "after": "The policy reads the lender once the column is applied: the cell before each new cell, or the cell after it at a row's start. A column whose lender is another person's new cell, or holds their pending record, is refused as nested; the others pass, as the host's check decides.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room allows and refuses different column changes; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": ["packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts"],
+  "changeset": "ordered-column-merged-lender",
+  "migration": null
+}

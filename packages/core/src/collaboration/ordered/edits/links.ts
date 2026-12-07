@@ -17,6 +17,7 @@ import { createOrderedItem, insertedPending, isHidden } from '../model/document.
 import { insertItems, isolateUnits, nextSeq, relabel, replaceItems } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import {
+  holdsRunFormat,
   isUnit,
   type OrderedFormatRecord,
   type OrderedItem,
@@ -24,13 +25,8 @@ import {
   type OrderedSuggestion,
 } from '../model/types.ts';
 import { relationshipIdAttribute, withChildren, withId, wmlAttribute } from '../ooxml-nodes.ts';
-import {
-  closeOf,
-  itemsInside,
-  refuseLocked,
-  refuseLockedAt,
-  refuseLockedWithin,
-} from '../placement.ts';
+import { closeOf, itemsInside } from '../placement.ts';
+import { refuseLocked, refuseLockedAt, refuseLockedWithin } from '../locked-content.ts';
 import {
   currentFace,
   pendingOwn,
@@ -240,7 +236,10 @@ export function insertLink(
   insertItems(ctx.doc, ctx.story, openAfter(ctx, first), [open]);
   if (look.style !== undefined) styleUnits(ctx, units, { set: look.style }, suggestion);
   if (look.newStyle !== undefined) addStyle(ctx, suggestion.id, look.newStyle);
-  if (ctx.direct) settle(ctx.doc, suggestion.id);
+  if (ctx.direct) {
+    settle(ctx, suggestion.id);
+  }
+
   return suggestion.id;
 }
 
@@ -360,7 +359,7 @@ export function removeLink(
     const kept = shellOf(open).attributes;
     rewrap(ctx, open, close, partList(before, inside, after, kept, null, kept), suggestion);
     if (unstyle) styleUnits(ctx, inside, unstyle, suggestion);
-    settle(ctx.doc, suggestion.id);
+    settle(ctx, suggestion.id);
     return suggestion.id;
   }
 
@@ -389,6 +388,11 @@ function styleUnits(
 ): void {
   const seq = nextSeq(ctx.doc);
   for (const item of items) {
+    // A unit with no run (an equation, an element kept whole) takes no character style
+    if (!holdsRunFormat(item)) {
+      continue;
+    }
+
     if ('remove' in write && !shows(ctx, item, write.remove)) continue;
     if (ownUnit(ctx, item)) {
       replaceItems(
@@ -495,7 +499,7 @@ export function retargetLink(
 
   const parts = partList(before, inside, after, shell.attributes, aimed, shell.attributes);
   rewrap(ctx, open, close, parts, suggestion);
-  settle(ctx.doc, suggestion.id);
+  settle(ctx, suggestion.id);
   return suggestion.id;
 }
 

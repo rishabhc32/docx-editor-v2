@@ -26,7 +26,7 @@ import {
 import {
   act,
   converged,
-  roomFile,
+  exportedRoom,
   sameAsAlone,
   select,
   storyAsRead,
@@ -146,7 +146,7 @@ describe('page fields', () => {
       inBody(1, 4, 'SECTIONPAGES'),
       inBody(2, 6, 'PAGE_X_OF_Y'),
     ]);
-    const story = storyAsRead(roomFile(room.room.document, FILE));
+    const story = storyAsRead(exportedRoom(room, FILE));
     expect(story).toMatch(/<w:ins[ >]/);
     expect(story).toContain('SECTIONPAGES');
   });
@@ -154,16 +154,16 @@ describe('page fields', () => {
   test("the party rules: a party's page field in a header is refused", async () => {
     const room = localRoom(WITH_HEADER, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana', { wordFile: WITH_HEADER });
-    const before = storyAsRead(roomFile(room.room.document, WITH_HEADER), HEADER_PART);
+    const before = storyAsRead(exportedRoom(room, WITH_HEADER), HEADER_PART);
     await act(ana, inHeader('PAGE'));
     expect(ana.refusals.map((r) => `${r.code}:${r.reason}`)).toEqual(['ordered-refused:furniture']);
     expect(sameAsRoom(ana, room)).toBe(true);
-    expect(storyAsRead(roomFile(room.room.document, WITH_HEADER), HEADER_PART)).toBe(before);
+    expect(storyAsRead(exportedRoom(room, WITH_HEADER), HEADER_PART)).toBe(before);
   });
 
   test("a party's proposal: accepted it stays, rejected nothing is left", async () => {
     const review = reviewTestModule();
-    const original = storyAsRead(roomFile(localRoom().room.document, FILE));
+    const original = storyAsRead(exportedRoom(localRoom(), FILE));
     for (const decision of ['accept', 'reject'] as const) {
       const room = localRoom(FILE, { policy: suggestionsOnlyPolicy() });
       const ana = await join(room, 'Ana', { review });
@@ -178,7 +178,7 @@ describe('page fields', () => {
       expect(decided.ok).toBe(true);
       await settle();
       converged(room, [ana, olive]);
-      const story = storyAsRead(roomFile(room.room.document, FILE));
+      const story = storyAsRead(exportedRoom(room, FILE));
       expect(story).not.toMatch(/<w:ins[ >]/);
       if (decision === 'accept') expect(story).toContain('NUMPAGES');
       else expect(story).toBe(original);
@@ -188,13 +188,13 @@ describe('page fields', () => {
   test("a party's undo takes the proposed field back, and redo proposes it again", async () => {
     const room = localRoom(FILE, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana');
-    const original = storyAsRead(roomFile(room.room.document, FILE));
+    const original = storyAsRead(exportedRoom(room, FILE));
     await act(ana, inBody(1, 4, 'PAGE_X_OF_Y'));
-    const proposed = storyAsRead(roomFile(room.room.document, FILE));
+    const proposed = storyAsRead(exportedRoom(room, FILE));
     await act(ana, (e) => e.surface?.undo());
-    expect(storyAsRead(roomFile(room.room.document, FILE))).toBe(original);
+    expect(storyAsRead(exportedRoom(room, FILE))).toBe(original);
     await act(ana, (e) => e.surface?.redo());
-    expect(storyAsRead(roomFile(room.room.document, FILE))).toBe(proposed);
+    expect(storyAsRead(exportedRoom(room, FILE))).toBe(proposed);
     converged(room, [ana]);
   });
 
@@ -205,7 +205,7 @@ describe('page fields', () => {
       login: ORGANISER,
       wordFile: WITH_HEADER,
     });
-    const header = () => storyAsRead(roomFile(room.room.document, WITH_HEADER), HEADER_PART);
+    const header = () => storyAsRead(exportedRoom(room, WITH_HEADER), HEADER_PART);
     const original = header();
     await act(olive, inHeader('PAGE_X_OF_Y'));
     const typed = header();
@@ -221,7 +221,7 @@ describe('page fields', () => {
     const room = localRoom(FILE, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana');
     await act(ana, inBody(1, 4, 'PAGE'));
-    const bytes = writeOoxmlPackage(roomFile(room.room.document, FILE));
+    const bytes = writeOoxmlPackage(exportedRoom(room, FILE));
     const again = openOrderedWordFile(bytes, { file: 2 }).document;
     expect(orderedCards(again).length).toBe(1);
   });
@@ -230,7 +230,7 @@ describe('page fields', () => {
 describe("a field's instruction and result (the editing API's lane)", () => {
   test('a new instruction and new results save as the editor alone writes them', async () => {
     const { room } = await sameAsAlone(FIELDS, 'edit', [code(0, 'NUMPAGES')]);
-    expect(storyAsRead(roomFile(room.room.document, FIELDS))).not.toContain(' PAGE ');
+    expect(storyAsRead(exportedRoom(room, FIELDS))).not.toContain(' PAGE ');
     await sameAsAlone(FIELDS, 'edit', [code(1, 'page')]);
     await sameAsAlone(FIELDS, 'edit', [results(['7', '12'])]);
     // A result that is the text already, and one the field does not have, change nothing
@@ -240,24 +240,24 @@ describe("a field's instruction and result (the editing API's lane)", () => {
   test("the organiser's undo of a new result shows the old one, and redo the new", async () => {
     const room = localRoom(FIELDS);
     const olive = await join(room, 'Olive', { mode: 'edit', login: ORGANISER, wordFile: FIELDS });
-    const original = storyAsRead(roomFile(room.room.document, FIELDS));
+    const original = storyAsRead(exportedRoom(room, FIELDS));
     await act(olive, results(['9', null]));
     await act(olive, code(1, 'PAGE'));
-    const changed = storyAsRead(roomFile(room.room.document, FIELDS));
+    const changed = storyAsRead(exportedRoom(room, FIELDS));
     expect(changed).toContain('>9<');
     await act(olive, (e) => e.surface?.undo());
     await act(olive, (e) => e.surface?.undo());
-    expect(storyAsRead(roomFile(room.room.document, FIELDS))).toBe(original);
+    expect(storyAsRead(exportedRoom(room, FIELDS))).toBe(original);
     await act(olive, (e) => e.surface?.redo());
     await act(olive, (e) => e.surface?.redo());
-    expect(storyAsRead(roomFile(room.room.document, FIELDS))).toBe(changed);
+    expect(storyAsRead(exportedRoom(room, FIELDS))).toBe(changed);
     converged(room, [olive]);
   });
 
   test("the party rules: a party's field instruction or result is refused as untracked", async () => {
     const room = localRoom(FIELDS, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana', { wordFile: FIELDS });
-    const original = storyAsRead(roomFile(room.room.document, FIELDS));
+    const original = storyAsRead(exportedRoom(room, FIELDS));
     await act(ana, code(0, 'NUMPAGES'));
     await act(ana, results(['5', null]));
     expect(ana.refusals.map((r) => `${r.code}:${r.reason}`)).toEqual([
@@ -265,7 +265,7 @@ describe("a field's instruction and result (the editing API's lane)", () => {
       'ordered-refused:text',
     ]);
     expect(sameAsRoom(ana, room)).toBe(true);
-    expect(storyAsRead(roomFile(room.room.document, FIELDS))).toBe(original);
+    expect(storyAsRead(exportedRoom(room, FIELDS))).toBe(original);
   });
 
   test('a refresh and typing beside the field at the same time converge', async () => {
@@ -277,7 +277,7 @@ describe("a field's instruction and result (the editing API's lane)", () => {
     results(['2', '8'])(olive.editor);
     await settle();
     converged(room, [ana, olive]);
-    const story = storyAsRead(roomFile(room.room.document, FIELDS));
+    const story = storyAsRead(exportedRoom(room, FIELDS));
     expect(story).toContain('No. ');
     expect(story).toContain('>8<');
   });
@@ -288,9 +288,38 @@ describe("a format of a field's result", () => {
 
   test('bold over a field reaches its result, as the editor alone writes it', async () => {
     const { room } = await sameAsAlone(BOLD_FIELD, 'edit', [(e) => (select(e, 0, 0, 11), bold(e))]);
-    expect(storyAsRead(roomFile(room.room.document, BOLD_FIELD))).toContain(
+    expect(storyAsRead(exportedRoom(room, BOLD_FIELD))).toContain(
       '<w:rPr><w:b/><w:i/></w:rPr><w:t>1</w:t>'
     );
     await sameAsAlone(BOLD_FIELD, 'suggesting', [(e) => (select(e, 0, 5, 6), bold(e))]);
+  });
+
+  // `{ IF { MERGEFIELD Name } = "" "Dear" "" }`: the outer field's result takes the format, else
+  // its own separator's run, never a run of the field in its code
+  const ifField = (inner: string, result: string) =>
+    docx(
+      p(
+        t('Page ') +
+          '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+          '<w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>' +
+          inner +
+          '<w:r><w:instrText xml:space="preserve"> = "" "Dear" "" </w:instrText></w:r>' +
+          '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' +
+          result +
+          '<w:r><w:fldChar w:fldCharType="end"/></w:r>' +
+          t(' here.')
+      )
+    );
+  const mergeWithoutResult =
+    '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+    '<w:r><w:instrText xml:space="preserve"> MERGEFIELD Name </w:instrText></w:r>' +
+    '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' +
+    '<w:r><w:fldChar w:fldCharType="end"/></w:r>';
+  const boldField: Act = (e) => (select(e, 0, 5, 6), bold(e));
+
+  test('bold over a field with a field in its code reaches the outer field only', async () => {
+    await sameAsAlone(ifField(mergeWithoutResult, ''), 'suggesting', [boldField]);
+    const withResults = ifField(fieldRuns('MERGEFIELD Name', '«Name»'), t('Dear'));
+    await sameAsAlone(withResults, 'suggesting', [boldField]);
   });
 });

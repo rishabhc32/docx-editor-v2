@@ -24,6 +24,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -43,7 +44,7 @@ const kinds = (room: ReturnType<typeof localRoom>): string[] =>
 function saved(room: ReturnType<typeof localRoom>): { styles: string; numbering: string } {
   const base = readOoxmlPackage(FILE);
   if (!base.ok) throw new Error('no base');
-  const bytes = orderedPackageBytes(room.room.document, base.package);
+  const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');
   openOrderedWordFile(bytes, { file: 2 });
@@ -156,9 +157,7 @@ function editorMedia(person: Person): Uint8Array[] {
 function savedMedia(room: ReturnType<typeof localRoom>): string[] {
   const base = readOoxmlPackage(FILE);
   if (!base.ok) throw new Error('no base');
-  const bytes = orderedPackageBytes(room.room.document, base.package, {
-    blobs: (hash) => room.blob(hash),
-  });
+  const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');
   openOrderedWordFile(bytes, { file: 2 });
@@ -169,9 +168,7 @@ function savedMedia(room: ReturnType<typeof localRoom>): string[] {
 function savedImageLinks(room: ReturnType<typeof localRoom>): string[] {
   const base = readOoxmlPackage(FILE);
   if (!base.ok) throw new Error('no base');
-  const bytes = orderedPackageBytes(room.room.document, base.package, {
-    blobs: (hash) => room.blob(hash),
-  });
+  const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');
   return pkg.package.externalTargets
@@ -342,9 +339,7 @@ describe("a picture's alt text in an ordered room", () => {
     for (const person of [olive, ana]) expect(flags(editorXml(person))).toBe(2);
     const base = readOoxmlPackage(FILE);
     if (!base.ok) throw new Error('no base');
-    const saved = unzipSync(
-      orderedPackageBytes(room.room.document, base.package, { blobs: (hash) => room.blob(hash) })
-    );
+    const saved = unzipSync(orderedPackageBytes(room.room.document, base.package, roomMedia(room)));
     const body = saved['word/document.xml'];
     if (body === undefined) throw new Error('no body');
     expect(flags(strFromU8(body))).toBe(2);

@@ -28,6 +28,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -151,9 +152,7 @@ const checked = (room: Room, people: readonly Person[]) => {
 
 /** The room's saved file, with the room's blobs, opened again. */
 function saved(room: Room) {
-  const bytes = orderedPackageBytes(room.room.document, packageOf(FILE), {
-    blobs: (hash) => room.blob(hash),
-  });
+  const bytes = orderedPackageBytes(room.room.document, packageOf(FILE), roomMedia(room));
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');
   return { pkg: pkg.package, doc: openOrderedWordFile(bytes, { file: 2 }).document };
@@ -168,9 +167,7 @@ const savedMedia = (room: Room): Uint8Array[] =>
 /** The saved file reopens with the room's view, or (`body`) with the room's body. */
 function reopens(room: Room, shape: Shape): void {
   if (shape.reopen === 'exact') {
-    checkSaveAndLoad(room.room.document, shape.kind, packageOf(FILE), {
-      blobs: (hash) => room.blob(hash),
-    });
+    checkSaveAndLoad(room.room.document, shape.kind, packageOf(FILE), roomMedia(room));
     return;
   }
   const live = comparable(composeOrderedPart(room.room.document, BODY).part);

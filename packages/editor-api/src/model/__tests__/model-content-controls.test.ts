@@ -534,6 +534,111 @@ describe('a control is written through the document’s own write path', () => {
     expect(await mainXmlOf(runtime)).toContain('REPLACED');
   });
 
+  // Word refuses an edit of a group control's own content; a control nested in it stays editable
+  const GROUP = docx(
+    `<w:sdt><w:sdtPr><w:tag w:val="group"/><w:group/></w:sdtPr><w:sdtContent>` +
+      `<w:p><w:r><w:t>Own words.</w:t></w:r></w:p>` +
+      `<w:sdt><w:sdtPr><w:tag w:val="field"/></w:sdtPr><w:sdtContent>` +
+      `<w:p><w:r><w:t>Field.</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt>`
+  );
+
+  test("a write in a group control's own content is refused as protected content", async () => {
+    const runtime = await serverRuntime(GROUP);
+    const before = await mainXmlOf(runtime);
+    let inner = '';
+    try {
+      await runtime.run(async (context) => {
+        context.document.body.paragraphs.getFirst().insertText('Q', 'End');
+        await context.sync();
+      });
+    } catch (error) {
+      inner = isDocxEditorError(error) ? (error.debugInfo.innerError?.code ?? '') : '';
+    }
+
+    expect(inner).toBe('edit.protected-content');
+    expect(await mainXmlOf(runtime)).toBe(before);
+  });
+
+  test('a write in a control nested in a group goes through', async () => {
+    const runtime = await serverRuntime(GROUP);
+    const text = await runtime.run(async (context) => {
+      const field = context.document.body.paragraphs.getLast();
+      field.insertText('Q', 'End');
+      await context.sync();
+
+      // Reads answer the document as the batch was planned, so the text is read after the write
+      field.load('text');
+      await context.sync();
+      return field.text;
+    });
+    expect(text).toBe('Field.Q');
+  });
+
+  // Word saves every group with `contentLocked`, and a field nested in it stays editable (Word)
+  const WORD_GROUP = docx(
+    `<w:sdt><w:sdtPr><w:tag w:val="group"/><w:lock w:val="contentLocked"/><w:group/></w:sdtPr>` +
+      `<w:sdtContent><w:p><w:r><w:t>Own words.</w:t></w:r></w:p>` +
+      `<w:sdt><w:sdtPr><w:tag w:val="field"/><w:text/></w:sdtPr><w:sdtContent>` +
+      `<w:p><w:r><w:t>Field.</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt>`
+  );
+
+  test('a field in a Word-saved group is filled, and its lock is its own', async () => {
+    const runtime = await serverRuntime(WORD_GROUP);
+    const read = await runtime.run(async (context) => {
+      const group = context.document.contentControls.getFirst();
+      const field = group.contentControls.getFirst();
+      group.load('cannotEdit');
+      field.load('cannotEdit');
+      field.insertText('Ana', 'Replace');
+      await context.sync();
+      field.load('text');
+      await context.sync();
+      return { group: group.cannotEdit, field: field.cannotEdit, text: field.text };
+    });
+    expect(read).toEqual({ group: true, field: false, text: 'Ana' });
+  });
+
+  // Word's Accept All and Reject All leave a change a lock keeps and decide the others
+  const del = (id: number, text: string) =>
+    `<w:del w:id="${id}" w:author="Bea" w:date="2026-11-26T00:00:00Z"><w:r>` +
+    `<w:delText>${text}</w:delText></w:r></w:del>`;
+  const HELD = docx(
+    `<w:p><w:r><w:t xml:space="preserve">A: </w:t></w:r><w:sdt><w:sdtPr><w:tag w:val="group"/>` +
+      `<w:lock w:val="contentLocked"/><w:group/></w:sdtPr><w:sdtContent>${del(6, 'ab')}` +
+      `</w:sdtContent></w:sdt></w:p><w:p><w:r><w:t>Signed</w:t></w:r>${del(7, '.')}</w:p>`
+  );
+
+  for (const action of ['acceptAll', 'rejectAll'] as const) {
+    test(`${action} leaves the change in a Word-saved group and decides the other`, async () => {
+      const runtime = await serverRuntime(HELD);
+      const count = await runtime.run(async (context) => {
+        context.document.body.revisions[action]();
+        await context.sync();
+        const revisions = context.document.body.revisions;
+        revisions.load('items');
+        await context.sync();
+        return revisions.items.length;
+      });
+      expect(count).toBe(1);
+      const xml = await mainXmlOf(runtime);
+      expect(xml).toContain('w:id="6"');
+      expect(xml).not.toContain('w:id="7"');
+    });
+  }
+
+  test("a write in a Word-saved group's own words is refused", async () => {
+    const runtime = await serverRuntime(WORD_GROUP);
+    const before = await mainXmlOf(runtime);
+    const code = await codeOf(() =>
+      runtime.run(async (context) => {
+        context.document.body.paragraphs.getFirst().insertText('Q', 'End');
+        await context.sync();
+      })
+    );
+    expect(code).not.toBe('');
+    expect(await mainXmlOf(runtime)).toBe(before);
+  });
+
   test('a location no control has is refused before anything is sent', async () => {
     const runtime = await serverRuntime(CONTROLS);
     const code = await codeOf(() =>

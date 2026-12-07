@@ -6,12 +6,30 @@ import { promptRemovedForGood, showsBlockPrompt } from '../compose/paragraph.ts'
 import { insertionTakenBack, isHidden, storyOfItem } from '../model/document.ts';
 import { relabel } from '../model/mutations.ts';
 import { recordPromptMarkChange, promptControlsOf, promptMarksOf } from '../model/prompt-marks.ts';
+import { recordUndo } from '../model/undo-record.ts';
 import type { OrderedDocument, OrderedItem, OrderedStory } from '../model/types.ts';
 import { itemsInside } from '../placement.ts';
 import { replacedPromptUnit } from './settle-named-prompts.ts';
 
-/** A prompt mark's control: items never move, so the answer holds while the mark is in a story. */
+/**
+ * A prompt mark's control: the answer holds while the mark and the control's open item are in a
+ * story and the mark does not move. A settle can put another open item in its place
+ * (`settle-emptied.ts`). Only a loose run moves (`settle-paragraphs.ts`): it forgets the marks it
+ * moves (`forgetPromptControls`).
+ */
 const controlOfMark = new WeakMap<OrderedItem, OrderedItem | null>();
+
+/** Forget the control of each item that a settle moves, now and when its undo moves it back. */
+export function forgetPromptControls(doc: OrderedDocument, items: readonly OrderedItem[]): void {
+  const forget = (): void => {
+    for (const item of items) {
+      controlOfMark.delete(item);
+    }
+  };
+
+  forget();
+  recordUndo(doc, forget);
+}
 
 /**
  * Show or hide the marks of every block prompt of two or more paragraphs, by its control's
@@ -41,7 +59,10 @@ export function settlePromptMarks(doc: OrderedDocument): void {
 /** The block control a prompt mark sits in right inside: the first open block item back. */
 function controlOf(story: OrderedStory, mark: OrderedItem): OrderedItem | null {
   const known = controlOfMark.get(mark);
-  if (known !== undefined) return known;
+  if (known === null || (known !== undefined && known.leaf?.tree === story.tree)) {
+    return known;
+  }
+
   let found: OrderedItem | null = null;
   let depth = 0;
   for (let item = story.tree.prev(mark); item; item = story.tree.prev(item)) {
@@ -82,7 +103,8 @@ function settleControl(doc: OrderedDocument, story: OrderedStory, open: OrderedI
     return;
   }
 
-  const hidden = !showsBlockPrompt(new ComposeContext(doc, story, {}), open);
+  const ctx = new ComposeContext(doc, story, {});
+  const hidden = !showsBlockPrompt(ctx, open);
 
   // Each prompt mark ends a paragraph of the prompt, with what was typed or put in it
   const paragraphs: { readonly mark: OrderedItem; readonly holds: boolean }[] = [];
@@ -95,14 +117,23 @@ function settleControl(doc: OrderedDocument, story: OrderedStory, open: OrderedI
       continue;
     }
 
+    // A mark a replacement took away is no paragraph of the prompt (`settle-named-prompts.ts`)
     if (depth === 0 && item.kind === 'mark' && item.prompt === true) {
+      if (replacedPromptUnit(doc, item)) {
+        continue;
+      }
+
       paragraphs.push({ mark: item, holds });
       holds = false;
       continue;
     }
 
-    // The prompt's own units hide with the prompt; anything else that shows is content
-    if (item.prompt === true && item.kind !== 'mark') continue;
+    // The prompt's own units hide with the prompt, and so does a control in it that goes with it
+    // (`hideBlockPrompt`); anything else that shows is content
+    if ((item.prompt === true && item.kind !== 'mark') || ctx.hiddenPrompts.has(item)) {
+      continue;
+    }
+
     if (!isHidden(doc, item)) holds = true;
   }
 

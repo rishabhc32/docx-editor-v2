@@ -34,6 +34,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -80,6 +81,14 @@ const KNOWN: readonly KnownPaste[] = [
     kinds: ['bound'],
     party: ['not-covered'],
     organiser: ['not-covered'],
+  },
+  {
+    cause:
+      "A group control's own content: both refuse an edit of it (`locked`), as Word does; the controls nested in a group take edits",
+    owner: 'both',
+    kinds: ['group'],
+    party: ['locked'],
+    organiser: ['locked'],
   },
   {
     cause:
@@ -244,7 +253,8 @@ async function partyPaste(kind: MatrixKind, file: Uint8Array, flavours: Copied):
   }
   if (!skips(kind, 'party', 'alone'))
     expectAgrees(label, listed(room, file), alone(file, kind, true, flavours), true);
-  if (!skips(kind, 'party', 'reopen')) checkSaveAndLoad(room.room.document, label, packageOf(file));
+  if (!skips(kind, 'party', 'reopen'))
+    checkSaveAndLoad(room.room.document, label, packageOf(file), roomMedia(room));
   for (const item of olive.editor.getReviewItems())
     if (item.kind === 'revision' && item.author === 'Ana') olive.editor.rejectReviewItem(item.key);
   await settle(12);

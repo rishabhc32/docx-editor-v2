@@ -1,0 +1,10 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy refused a party's deletion or join as nested when its range or target reached another person's pending new cell, row or table, even where it struck nothing there: a cell's last mark is never joined or struck, and an empty cell has no words. The host's check allows those changes. It also allowed a party's deletion of a note reference whose note text holds another person's pending words: the deletion strikes the note's text too, inside their insertion, and the host's check refuses it.",
+  "after": "A deletion and a join are judged once applied, by the items they struck, in every story. A strike of another person's new words, paragraph mark or note reference, of words in their new cell, row or table, or of their words in a note whose reference the party struck, is refused as nested; a deletion or join that strikes nothing of theirs passes.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room allows and refuses different deletions; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": ["packages/core/src/collaboration/ordered/__tests__/room-policy-strikes.test.ts"],
+  "changeset": "ordered-strike-judged-by-struck",
+  "migration": null
+}

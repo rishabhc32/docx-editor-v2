@@ -14,7 +14,15 @@ import { withUndoRecord } from '../../model/undo-record.ts';
 import { BODY, DATE } from '../change-apply-fixture.ts';
 import { docx, p, t } from '../word-fixtures.ts';
 import { closeAll, join, localRoom, ORGANISER, PARTY, surface } from './editor-harness.ts';
-import { act, alone, converged, roomFile, select, storyAsRead, type Act } from './links-harness.ts';
+import {
+  act,
+  alone,
+  converged,
+  exportedRoom,
+  select,
+  storyAsRead,
+  type Act,
+} from './links-harness.ts';
 import { testPerson } from '../test-persons.ts';
 
 afterEach(closeAll);
@@ -65,7 +73,7 @@ describe("a table of contents' heading paragraph", () => {
         expect(await act(typist, edit)).toEqual({ ok: true, changed: true });
         converged(room, [typist, other]);
         const editorAlone = await alone(FILE, 'Ana', mode, edit);
-        const saved = roomFile(room.room.document, FILE);
+        const saved = exportedRoom(room, FILE);
         expect(storyAsRead(saved)).toBe(storyAsRead(editorAlone));
       });
 

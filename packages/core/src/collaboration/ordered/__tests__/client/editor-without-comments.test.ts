@@ -14,6 +14,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   settle,
   surface,
@@ -40,7 +41,7 @@ describe("a room's Word file without comments", () => {
 
     const doc = room.room.document;
     const base = packageOf(FILE);
-    const keep = orderedPackageBytes(doc, base);
+    const keep = orderedPackageBytes(doc, base, roomMedia(room));
     const kept = unzipSync(keep);
     expect(text(kept['word/comments.xml'])).toContain('Why?');
     expect(text(kept['word/document.xml'])).toContain('<w:commentRangeStart ');
@@ -54,7 +55,12 @@ describe("a room's Word file without comments", () => {
       comments: 'remove',
     });
     const remove = Buffer.concat(chunks);
-    expect(Buffer.compare(remove, orderedPackageBytes(doc, base, { comments: 'remove' }))).toBe(0);
+    expect(
+      Buffer.compare(
+        remove,
+        orderedPackageBytes(doc, base, { ...roomMedia(room), comments: 'remove' })
+      )
+    ).toBe(0);
 
     const removed = unzipSync(remove);
     const named = Object.entries(removed).filter(([name, data]) =>
@@ -70,7 +76,7 @@ describe("a room's Word file without comments", () => {
     );
 
     // Both files written, the room and both editors are as they were
-    expect(Buffer.compare(orderedPackageBytes(doc, base), keep)).toBe(0);
+    expect(Buffer.compare(orderedPackageBytes(doc, base, roomMedia(room)), keep)).toBe(0);
     for (const person of [olive, ana]) {
       expect(sameAsRoom(person, room)).toBe(true);
     }

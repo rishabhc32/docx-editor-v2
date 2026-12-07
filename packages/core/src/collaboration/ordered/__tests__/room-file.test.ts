@@ -1,4 +1,4 @@
-// Addresses carry the room's Word file number (design D8). A change made against Word file k
+// Addresses carry the room's file number (design D8). A change made against file k
 // names spaces of file k; the room on file k+1 loaded the same positions under other spaces, so
 // the change never applies there, even where the same paragraph sits at the same position. It
 // is refused by name, before the policy or the edit runs.

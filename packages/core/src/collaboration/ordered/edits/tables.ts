@@ -12,16 +12,12 @@ import type {
 import type { OrderedViewParagraph } from '../compose/context.ts';
 import { insertedPending } from '../model/document.ts';
 import { insertItems, relabel } from '../model/mutations.ts';
-import { OrderedRefusal } from '../model/refusal.ts';
+import type { OrderedItem } from '../model/types.ts';
+import { engineRefusal, OrderedRefusal } from '../model/refusal.ts';
 import { isWml } from '../ooxml-nodes.ts';
-import {
-  closeOf,
-  itemsInside,
-  refuseLockedBlocks,
-  refuseLockedTable,
-  refuseLockedWithin,
-} from '../placement.ts';
-import { holdWithin, pendingOwn, suggestionFor, takeBack, type Ctx } from './context.ts';
+import { closeOf, itemsInside } from '../placement.ts';
+import { refuseLockedPlace, refuseLockedTable, refuseLockedWithin } from '../locked-content.ts';
+import { holdWithin, nestedIn, pendingOwn, suggestionFor, takeBack, type Ctx } from './context.ts';
 import { takeBackNotesOf } from './note-body.ts';
 import { othersPending } from './retract.ts';
 import { blockOf } from './table-nodes.ts';
@@ -112,8 +108,12 @@ export function insertRow(ctx: Ctx, p: OrderedViewParagraph, where: 'above' | 'b
   );
   if (!inserted || inserted.kind === 'textValue')
     throw new OrderedRefusal('engine-refused', 'the engine inserted no row');
+
+  // The new row is in the containers the caret's row is in (a struck row around its table)
   const suggestion = suggestionFor(ctx);
-  const items = templateItems(ctx, inserted, suggestion.id);
+  const items = templateItems(ctx, inserted, suggestion.id).map((item) =>
+    nestedIn(item, row.within)
+  );
   const after = where === 'below' ? closeOf(ctx.story, row) : ctx.story.tree.prev(row);
   insertItems(ctx.doc, ctx.story, after, items);
   return suggestion.id;
@@ -148,24 +148,45 @@ export function deleteRow(
   }
 
   if (!options.evenStruck && struckAlready(ctx, row.dels)) return null;
-  const suggestion = suggestionFor(ctx);
-  for (const item of [row, close])
-    relabel(ctx.doc, ctx.story, item, { dels: [...item.dels, suggestion.id] });
+
+  // A cell holds one `w:cellIns`, `w:cellDel` or `w:cellMerge`: as the engine's tracked row
+  // deletion, a suggestion refuses a row whose cell shows one of its own (a pending new or struck
+  // column)
+  const cells = ownCellEdges(inside);
+  if (
+    !ctx.direct &&
+    cells.some((cell) => insertedPending(ctx.doc, cell) || struckAlready(ctx, cell.dels))
+  ) {
+    throw engineRefusal('deleteTableRow', 'unsupported-revision');
+  }
 
   // The row's own cells are struck too (`w:cellDel`, as the engine marks them); everything in
   // the row goes with it through `within`
-  let depth = 0;
-  for (const item of inside) {
-    const edge = item.kind === 'open' || item.kind === 'close';
-    if (edge && item.token === 'tbl') depth += item.kind === 'open' ? 1 : -1;
-    if (edge && item.token === 'tc' && depth === 0) {
-      relabel(ctx.doc, ctx.story, item, { dels: [...item.dels, suggestion.id] });
-    }
+  const suggestion = suggestionFor(ctx);
+  for (const item of [row, close, ...cells]) {
+    relabel(ctx.doc, ctx.story, item, { dels: [...item.dels, suggestion.id] });
+  }
 
+  for (const item of inside) {
     holdWithin(ctx, ctx.story, item, suggestion.id);
   }
 
   return suggestion.id;
+}
+
+/** The edges of a row's own cells among the items inside it, not those of a table in a cell. */
+function ownCellEdges(inside: readonly OrderedItem[]): OrderedItem[] {
+  const edges: OrderedItem[] = [];
+  let depth = 0;
+  for (const item of inside) {
+    if (item.token === 'tbl') {
+      depth += item.kind === 'open' ? 1 : -1;
+    } else if (item.token === 'tc' && depth === 0) {
+      edges.push(item);
+    }
+  }
+
+  return edges;
 }
 
 // ---- new tables ----
@@ -188,7 +209,7 @@ export function insertTable(
     throw new OrderedRefusal('invalid-edit', 'a column needs a width');
 
   // The table goes before the paragraph, into every block container it is in
-  refuseLockedBlocks(ctx, p.blocks);
+  refuseLockedPlace(ctx, p.blocks);
   const first = p.items[0] ?? p.mark;
   const before = ctx.story.tree.prev(first);
   const view = viewPart(ctx);
@@ -216,7 +237,9 @@ export function insertTable(
     throw new OrderedRefusal('engine-refused', 'the engine added more than a table');
   const suggestion = suggestionFor(ctx);
   const items = added.flatMap((node) =>
-    node.kind === 'textValue' ? [] : templateItems(ctx, node, suggestion.id)
+    node.kind === 'textValue'
+      ? []
+      : templateItems(ctx, node, suggestion.id).map((item) => nestedIn(item, p.mark.within))
   );
   insertItems(ctx.doc, ctx.story, before, items);
   return suggestion.id;

@@ -8,7 +8,8 @@
 //    with its Word revision ids;
 //  - after every round, when every frame has arrived: every copy equals the room, with no
 //    pending change left; decisions of random cards give one document in every order; and the
-//    saved file reopens with the same view and the same results of all decisions.
+//    saved file reopens with the same view and the same results of all decisions; and a close
+//    cleans the room (`compactOrdered`) with no change a person sees, and every copy with it.
 
 import { expect } from 'bun:test';
 import { readOoxmlPackage, type OoxmlPackage } from '../../../../store/package/ooxml-package.ts';
@@ -18,6 +19,9 @@ import {
 } from '../../../../store/package/ooxml-tree.ts';
 import { orderedCardOf } from '../../card-of.ts';
 import { applyOrderedChange } from '../../change/apply.ts';
+import { compactOrdered } from '../../change/compact.ts';
+import { orderedIdMinter } from '../../change/ids.ts';
+import { settleDecidedTables } from '../../change/settle-columns.ts';
 import { composeOrderedPart } from '../../compose/compose.ts';
 import { orderedPackageBytes } from '../../compose/package.ts';
 import type { OrderedResourceOptions } from '../../compose/resources.ts';
@@ -27,8 +31,10 @@ import { setStatus } from '../../model/mutations.ts';
 import type { OrderedDocument } from '../../model/types.ts';
 import { takeBack, withUndoRecord } from '../../model/undo-record.ts';
 import { decodeOrderedClientMessage, encodeOrderedServerMessage } from '../../protocol/codec.ts';
+import type { OrderedStampedChange } from '../../change/types.ts';
 import { OrderedRoom } from '../../room/room.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
+import { withCleanup } from '../fold-check.ts';
 import { normalizedBody, semanticBody } from '../matrix/compare.ts';
 import { seededRandom } from '../random.ts';
 import { actor } from '../room-harness.ts';
@@ -43,6 +49,7 @@ export function printOf(doc: OrderedDocument): string {
   return JSON.stringify({
     model: snapshot(doc, false),
     paraIds: [...doc.paraIds].sort(),
+    lastCounters: [...doc.lastCounters].sort(([a], [b]) => (a < b ? -1 : 1)),
     parts: [...doc.stories.keys()].map((name) =>
       serializeOoxmlPart(composeOrderedPart(doc, name).part)
     ),
@@ -51,11 +58,22 @@ export function printOf(doc: OrderedDocument): string {
 
 type Status = 'accepted' | 'rejected';
 
-/** Every story after decisions, in an order; the document is restored. */
+/**
+ * Every story after decisions, in an order, with what the room writes after a decision (its
+ * tables); the document is restored.
+ */
 function decided(doc: OrderedDocument, order: readonly (readonly [string, Status])[]): string[] {
   const { record } = withUndoRecord(doc, () => {
-    for (const [id, status] of order)
-      if (doc.suggestions.get(id)?.status === 'pending') setStatus(doc, id, status);
+    const made = order.filter(([id]) => doc.suggestions.get(id)?.status === 'pending');
+    for (const [id, status] of made) {
+      setStatus(doc, id, status);
+    }
+
+    settleDecidedTables(
+      doc,
+      made.map(([id]) => id),
+      orderedIdMinter('decided:1')
+    );
   });
   const parts = [...doc.stories.keys()].map((name) =>
     semanticBody(normalizedBody(composeOrderedPart(doc, name).part, (id) => id))
@@ -140,6 +158,30 @@ export function checkSaveAndLoad(
   return limited.size;
 }
 
+/**
+ * A close's cleanup (`compactOrdered`) changes nothing a person sees: the same stories, the same
+ * cards, and the same stories after every pending suggestion is accepted, or rejected.
+ */
+function checkCleanup(doc: OrderedDocument, label: string): void {
+  const pending = [...doc.suggestions.values()].filter((s) => s.status === 'pending');
+  const seen = () => ({
+    parts: [...doc.stories.keys()].map((name) =>
+      serializeOoxmlPart(composeOrderedPart(doc, name).part)
+    ),
+    cards: orderedCards(doc).map((card) => card.suggestions.join('|')),
+    accepted: decided(
+      doc,
+      pending.map(({ id }) => [id, 'accepted'] as const)
+    ),
+    rejected: decided(
+      doc,
+      pending.map(({ id }) => [id, 'rejected'] as const)
+    ),
+  });
+  const live = seen();
+  expect({ label, cleaned: withCleanup(doc, seen) }).toEqual({ label, cleaned: live });
+}
+
 /** What a session did. */
 export interface SessionResult {
   readonly order: number;
@@ -154,6 +196,9 @@ export interface SessionResult {
   readonly frames: number;
   /** Suggestions a documented Word-form limit kept out of the save check, over the rounds. */
   readonly limited: number;
+  /** The room's log, and its length at the end of each round. */
+  readonly log: readonly OrderedStampedChange[];
+  readonly rounds: readonly number[];
 }
 
 /**
@@ -198,6 +243,7 @@ export function runSession(
   let changes = 0;
   let decidedCount = 0;
   let limitedTotal = 0;
+  const ends: number[] = [];
 
   const reachRoom = (k: number) => {
     const frame = toRoom[k]?.shift();
@@ -283,6 +329,15 @@ export function runSession(
         expect(orderedCardOf(room.document, id)?.suggestions).toEqual(card.suggestions);
     checkDecisionOrders(room.document, rand, label);
     limitedTotal += checkSaveAndLoad(room.document, label);
+    checkCleanup(room.document, label);
+
+    // A close: every copy reloads the room's file, cleaned as the room is
+    for (const doc of [room.document, ...clients.map((client) => client.doc)]) {
+      compactOrdered(doc);
+    }
+
+    prints.set(room.order, printOf(room.document));
+    ends.push(room.order);
   }
   const refused = { invalid: 0, local: 0, reapply: 0, room: 0 };
   for (const client of clients) {
@@ -298,5 +353,7 @@ export function runSession(
     decided: decidedCount,
     frames,
     limited: limitedTotal,
+    log: room.joinSnapshot(0),
+    rounds: ends,
   };
 }

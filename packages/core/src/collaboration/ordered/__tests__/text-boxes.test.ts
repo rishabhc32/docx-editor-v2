@@ -6,12 +6,15 @@
 import { describe, expect, test } from 'bun:test';
 import { readOoxmlPackage, type OoxmlPackage } from '../../../store/package/ooxml-package.ts';
 import { serializeOoxmlPart } from '../../../store/package/ooxml-tree.ts';
+import { orderedCardOf } from '../card-of.ts';
+import { orderedCardSeen } from '../change/apply-decide.ts';
 import { orderedIdMinter } from '../change/ids.ts';
 import { applyOrderedChange } from '../change/apply.ts';
 import type { OrderedChange } from '../change/types.ts';
 import { openOrderedWordFile } from '../client/open.ts';
 import { composeOrderedPart, orderedViewParagraph } from '../compose/compose.ts';
 import { composeOrderedPackage, orderedPackageBytes } from '../compose/package.ts';
+import { decideOrdered, orderedCards } from '../decide.ts';
 import { orderedPlaceAt } from '../edits/places.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import { isTextBoxStoryName, textBoxHostOf } from '../model/text-boxes.ts';
@@ -86,11 +89,13 @@ describe('text boxes (group 9.9)', () => {
     const box = boxOf(doc);
     expect(text(doc, box)).toBe('Box text');
     expect(textBoxHostOf(doc, box)?.host).toBe(BODY);
+
     // The body's paragraph keeps the object as one unit
     expect(text(doc, BODY, 1)).toBe('Alpha ￼ Omega.');
     const xml = body(doc);
     expect(boxXml(xml)).toContain('Box text');
     expect(xml).toBe(serializeOoxmlPart(base.parts.get(BODY)!));
+
     // No part is written for the text box's story
     expect([...composeOrderedPackage(doc, base).parts.keys()].some(isTextBoxStoryName)).toBe(false);
   });
@@ -155,6 +160,7 @@ describe('text boxes (group 9.9)', () => {
     expect(xml).toContain('<w:delText xml:space="preserve">Box </w:delText>');
     expect(xml).toContain('<w:rPrChange');
     expect(xml.match(/<w:p[ >]/g)).toHaveLength(2);
+
     // The saved file holds the text box's suggestions, in both of its copies, and opens again
     const bytes = orderedPackageBytes(doc, base);
     const read = readOoxmlPackage(bytes, {});
@@ -206,6 +212,7 @@ describe('text boxes (group 9.9)', () => {
   test("another person's new text box: typing inside it is inside their suggestion", () => {
     const { doc, base } = open();
     const box = boxOf(doc);
+
     // Ana's copy of the text box is her insertion, and its text box a story of its own
     const view = orderedViewParagraph(doc, BODY, 1);
     const object = view?.chars.find((c) => c.item.kind === 'atom');
@@ -247,6 +254,7 @@ describe('text boxes (group 9.9)', () => {
       touched: targets.touched,
     });
     expect(verdict).toMatchObject({ ok: false, code: 'policy-nested' });
+
     // Ana's own typing there joins her insertion; a reject of it takes the copy and its text box
     const [sid = ''] = apply(doc, 'ana-1:2', {
       kind: 'insert',
@@ -301,9 +309,11 @@ describe('text boxes (group 9.9)', () => {
         if (error instanceof OrderedRefusal) return error.reason;
         throw error;
       }
+
       return 'applied';
     };
     expect(refusal(at(doc, box, 0, 1), box)).toBe('note-outside-body');
+
     // The paragraph that holds the text box takes one
     expect(refusal(at(doc, BODY, 0, 1), BODY)).toBe('applied');
   });
@@ -318,6 +328,7 @@ describe('text boxes (group 9.9)', () => {
         if (error instanceof OrderedRefusal) return error.reason;
         throw error;
       }
+
       return 'applied';
     };
     const typing = (): Body => ({
@@ -344,26 +355,23 @@ describe('text boxes (group 9.9)', () => {
       from: at(doc, BODY, 1, k),
       to: at(doc, BODY, 1, k + 1),
     });
+
     // Struck, the text box still shows, as Word shows it: a change in it is a suggestion
     expect(reason('ana-1:2', typing())).toBe('applied');
     expect(text(doc, box)).toBe('Box xtext');
     const late = { typing: typing(), centred: centred() };
+
+    // Her words in her struck object's text box are on the deletion's card: the engine decides
+    // a text box's revision with its object's
+    const seen = orderedCardSeen(doc, deletion) ?? [];
+    expect(seen.map((s) => s.suggestion)).toHaveLength(2);
     apply(
       doc,
       'olive-1:1',
-      {
-        kind: 'decide',
-        status: 'accepted',
-        cards: [
-          {
-            suggestions: [
-              { suggestion: deletion, version: doc.suggestions.get(deletion)!.version },
-            ],
-          },
-        ],
-      } as Body,
+      { kind: 'decide', status: 'accepted', cards: [{ suggestions: seen }] } as Body,
       'Olive'
     );
+
     // Gone with its object: nothing a change made there would show. The changes name places
     // from before the decision, as a copy that has not seen it yet sends them
     const before = JSON.stringify(snapshot(doc, false));
@@ -382,8 +390,10 @@ describe('text boxes (group 9.9)', () => {
         if (error instanceof OrderedRefusal) return error.reason;
         throw error;
       }
+
       return 'applied';
     };
+
     // A link around "Box" and a second paragraph, so that each edit would apply in a shown box
     const from = at(doc, box, 0, 0);
     const to = at(doc, box, 0, 3);
@@ -410,6 +420,7 @@ describe('text boxes (group 9.9)', () => {
       mode: 'edit',
       mark: { space: mark.space, offset: mark.offset },
     };
+
     // The text box object goes, with the deletion accepted
     const view = orderedViewParagraph(doc, BODY, 1);
     const k = view?.chars.findIndex((c) => c.item.kind === 'atom') ?? -1;
@@ -431,5 +442,44 @@ describe('text boxes (group 9.9)', () => {
     expect(reason('olive-1:4', unlink)).toBe('hidden-target');
     expect(reason('olive-1:5', removal)).toBe('hidden-target');
     expect(JSON.stringify(snapshot(doc, false))).toBe(before);
+  });
+
+  test('a suggestion in a text box that no longer shows is on no card', () => {
+    // The object goes by an accepted deletion, or by the organiser's direct one
+    for (const mode of ['suggest', 'edit'] as const) {
+      const { doc } = open();
+      const box = boxOf(doc);
+      const [enter = ''] = apply(
+        doc,
+        'ben-1:1',
+        { kind: 'split', part: box, mode: 'suggest', place: at(doc, box, 0, 4) },
+        'Ben'
+      );
+      const view = orderedViewParagraph(doc, BODY, 1);
+      const k = view?.chars.findIndex((c) => c.item.kind === 'atom') ?? -1;
+      const removal: Body = {
+        kind: 'delete',
+        part: BODY,
+        mode,
+        from: at(doc, BODY, 1, k),
+        to: at(doc, BODY, 1, k + 1),
+      };
+      const [deletion = ''] = apply(doc, 'olive-1:1', removal, 'Olive');
+      if (mode === 'suggest') {
+        const version = doc.suggestions.get(deletion)!.version;
+        const accept = {
+          kind: 'decide',
+          status: 'accepted',
+          cards: [{ suggestions: [{ suggestion: deletion, version }] }],
+        } as Body;
+        apply(doc, 'olive-1:2', accept, 'Olive');
+      }
+
+      // Compose writes no such text box, so its Enter has no card, as a reopen of the file has
+      // none: a decision on it is refused by name
+      expect({ mode, card: orderedCardOf(doc, enter) }).toEqual({ mode, card: null });
+      expect(orderedCards(doc).flatMap((card) => card.suggestions)).not.toContain(enter);
+      expect(() => decideOrdered(doc, enter, 'reject')).toThrow('hidden-target');
+    }
   });
 });

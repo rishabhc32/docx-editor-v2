@@ -4,6 +4,13 @@
 // module without importing it back — the two would otherwise form a cycle, and this is the
 // half both of them need.
 
+import {
+  lockForbidsEdit,
+  lockInForce,
+  lockPropertiesIn,
+  ownContentLockOf,
+  type ControlLockProperties,
+} from '../package/content-control-nodes.ts';
 import { findNode, parentNodeOf, type OoxmlEditResult } from '../package/ooxml-edit.ts';
 import {
   isInlineRunContainer,
@@ -217,17 +224,14 @@ export function lockFlagsFromValue(value: string | undefined): ContentControlLoc
   }
 }
 
-export function unionLockFlags(
-  a: ContentControlLockFlags,
-  b: ContentControlLockFlags
-): ContentControlLockFlags {
-  return { wrapper: a.wrapper || b.wrapper, content: a.content || b.content };
+/** What the lock rule reads of one control, typed or generic (`lockInForce`). */
+function lockPropertiesOf(control: OoxmlNode): ControlLockProperties {
+  return lockPropertiesIn(contentControlPropertiesOf(control));
 }
 
 /** Declared `w:lock/@w:val` on one control (absent → unlocked). */
 export function declaredLockOf(control: OoxmlNode): ContentControlLockFlags {
-  const lock = sdtPrChild(contentControlPropertiesOf(control), 'lock');
-  return lockFlagsFromValue(attributeValueOf(lock, 'val'));
+  return lockFlagsFromValue(lockPropertiesOf(control).lock);
 }
 
 /** Whether the control declares `w:dataBinding`. */
@@ -367,16 +371,22 @@ export function contentControlValueTypeOf(control: OoxmlNode): ContentControlVal
 }
 
 /**
- * Whether typing can never enter this control: its content is locked (`contentLocked`,
- * `sdtContentLocked`), bound to a data store (`w:dataBinding`), or a glyph or picture rather
- * than text (`w14:checkbox`, `w:picture`).
+ * Whether typing can never enter this control: its own content is locked (`contentLocked`,
+ * `sdtContentLocked`, a group: `ownContentLockOf`), bound to a data store (`w:dataBinding`), or a
+ * glyph or picture rather than text (`w14:checkbox`, `w:picture`).
  *
  * An unowned insertion at the outer edge of such a control lands beside it (`insertionSite`),
  * and the keyboard never names one as the owner of a keystroke (`insertOwnerOf`). Entering it
  * would be refused, or would write text into a checkbox glyph.
  */
 export function refusesTypedContent(control: OoxmlNode): boolean {
-  if (declaredLockOf(control).content || isBoundContentControl(control)) return true;
+  if (
+    lockForbidsEdit(ownContentLockOf(lockPropertiesOf(control))) ||
+    isBoundContentControl(control)
+  ) {
+    return true;
+  }
+
   const type = contentControlValueTypeOf(control);
   return type === 'checkbox' || type === 'picture';
 }
@@ -392,24 +402,23 @@ export function contentControlAncestorsOf(part: OoxmlPart, nodeId: string): Ooxm
   return chain.reverse();
 }
 
-/** Nested lock union for a control including its own declaration. */
+/** The lock in force over a control's own content (`lockInForce`). */
 export function effectiveLockOf(part: OoxmlPart, control: OoxmlNode): ContentControlLockFlags {
-  let flags = declaredLockOf(control);
-  for (const ancestor of contentControlAncestorsOf(part, control.id)) {
-    flags = unionLockFlags(flags, declaredLockOf(ancestor));
-  }
-  return flags;
+  return lockFlagsFromValue(
+    lockInForce([...contentControlAncestorsOf(part, control.id), control].map(lockPropertiesOf))
+  );
 }
 
-/** Effective content-edit lock at a node (union of every enclosing control, and itself). */
+/** The lock in force at a node: the controls around it, and itself when it is one. */
 export function effectiveContentLockAt(part: OoxmlPart, nodeId: string): ContentControlLockFlags {
-  let flags: ContentControlLockFlags = { wrapper: false, content: false };
   const self = findContentControl(part, nodeId);
-  if (self) flags = unionLockFlags(flags, declaredLockOf(self));
-  for (const ancestor of contentControlAncestorsOf(part, nodeId)) {
-    flags = unionLockFlags(flags, declaredLockOf(ancestor));
+  if (self) {
+    return effectiveLockOf(part, self);
   }
-  return flags;
+
+  return lockFlagsFromValue(
+    lockInForce(contentControlAncestorsOf(part, nodeId).map(lockPropertiesOf))
+  );
 }
 
 export function findContentControl(part: OoxmlPart, controlId: string): OoxmlElement | null {
@@ -480,130 +489,6 @@ export function checkboxPayloadOf(control: OoxmlNode): {
     checkedFont: attributeValueOf(checkedState, 'font') ?? 'MS Gothic',
     uncheckedFont: attributeValueOf(uncheckedState, 'font') ?? 'MS Gothic',
   };
-}
-
-/** Days in `month` (1–12) for a Gregorian `year`, or 0 when the month is out of range. */
-function daysInGregorianMonth(year: number, month: number): number {
-  if (month < 1 || month > 12) return 0;
-  if (month === 2) {
-    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-    return leap ? 29 : 28;
-  }
-  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
-}
-
-/**
- * Strict calendar date / date-time parse for content-control values destined for
- * `@w:fullDate`. Accepts `YYYY-MM-DD` or an ISO-8601 local/Zulu/offset date-time; rejects
- * impossible calendar dates (e.g. Feb 31), non-leap Feb 29, and malformed time suffixes.
- * Returns a normalized `xsd:dateTime` string (`…T…Z` or with a numeric offset).
- */
-export function normalizeSdtFullDate(value: string): string | null {
-  const trimmed = value.trim();
-  const match =
-    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?)?$/.exec(
-      trimmed
-    );
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const maxDay = daysInGregorianMonth(year, month);
-  if (maxDay === 0 || day < 1 || day > maxDay) return null;
-
-  const date = `${match[1]}-${match[2]}-${match[3]}`;
-  if (match[4] === undefined) return `${date}T00:00:00Z`;
-
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  if (hour > 23 || minute > 59 || second > 59) return null;
-
-  const fraction = match[7] !== undefined ? `.${match[7]}` : '';
-  const zone = match[8] ?? 'Z';
-  if (!isValidXsdDateTimeZone(zone)) return null;
-  return `${date}T${match[4]}:${match[5]}:${match[6]}${fraction}${zone}`;
-}
-
-/** Whether `zone` is a legal `xsd:dateTime` timezone: `Z` or a numeric offset within ±14:00. */
-function isValidXsdDateTimeZone(zone: string): boolean {
-  if (zone === 'Z') return true;
-  if (zone.length !== 6 || (zone[0] !== '+' && zone[0] !== '-')) return false;
-  const sign = zone[0] === '+' ? 1 : -1;
-  const zoneHour = Number(zone.slice(1, 3));
-  const zoneMinute = Number(zone.slice(4, 6));
-  if (!Number.isInteger(zoneHour) || !Number.isInteger(zoneMinute)) return false;
-  if (zoneHour < 0 || zoneMinute < 0 || zoneMinute > 59) return false;
-  const totalMinutes = sign * (zoneHour * 60 + zoneMinute);
-  if (totalMinutes > 14 * 60 || totalMinutes < -14 * 60) return false;
-  // The bound is exactly ±14:00; a fourteen-hour offset must carry `:00` minutes.
-  if (Math.abs(totalMinutes) === 14 * 60 && zoneMinute !== 0) return false;
-  return true;
-}
-
-/**
- * Format a calendar date for `w:dateFormat` patterns Word commonly authors.
- * Unrecognised tokens are left intact; invalid ISO input returns null.
- */
-export function formatSdtDateDisplay(iso: string, pattern: string | undefined): string | null {
-  const normalized = normalizeSdtFullDate(iso);
-  if (!normalized) return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(normalized);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const fmt = pattern && pattern.length > 0 ? pattern : 'M/d/yyyy';
-  const monthsShort = [
-    'Jan',
-    'Feb',
-    'Mar',
-    'Apr',
-    'May',
-    'Jun',
-    'Jul',
-    'Aug',
-    'Sep',
-    'Oct',
-    'Nov',
-    'Dec',
-  ];
-  const monthsLong = [
-    'January',
-    'February',
-    'March',
-    'April',
-    'May',
-    'June',
-    'July',
-    'August',
-    'September',
-    'October',
-    'November',
-    'December',
-  ];
-  return fmt.replace(/yyyy|yy|MMMM|MMM|MM|M|dd|d/g, (token) => {
-    switch (token) {
-      case 'yyyy':
-        return String(year);
-      case 'yy':
-        return String(year).slice(-2);
-      case 'MMMM':
-        return monthsLong[month - 1]!;
-      case 'MMM':
-        return monthsShort[month - 1]!;
-      case 'MM':
-        return String(month).padStart(2, '0');
-      case 'M':
-        return String(month);
-      case 'dd':
-        return String(day).padStart(2, '0');
-      case 'd':
-        return String(day);
-      default:
-        return token;
-    }
-  });
 }
 
 /** Whether a checkbox string value means checked. */

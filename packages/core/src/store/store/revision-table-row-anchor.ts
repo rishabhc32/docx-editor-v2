@@ -10,7 +10,7 @@ import {
   type OoxmlEditResult,
 } from '../package/ooxml-edit.ts';
 import { ooxmlTreesEqual } from '../package/ooxml-serialize.ts';
-import type { OoxmlElement, OoxmlNode, OoxmlPart } from '../package/ooxml-tree.ts';
+import type { OoxmlAttribute, OoxmlElement, OoxmlNode, OoxmlPart } from '../package/ooxml-tree.ts';
 import {
   tableHeightAnchor,
   wordHeightRows,
@@ -121,14 +121,26 @@ function heightsLeavingTableAnchor(
 
 /**
  * The table properties the row states, in schema order: its own `w:tblPrEx` members, and the
- * table's `w:tblPr` members it does not override.
+ * table's `w:tblPr` members it does not override. A member the table's pending `w:tblPrChange`
+ * changes stays that record's: a copy would keep it on the row after the record's reject.
  */
 function rowExceptions(table: OoxmlElement, row: OoxmlElement): OoxmlElement[] {
   const own = wmlChildNamed(row, 'tblPrEx');
   const tblPr = wmlChildNamed(table, 'tblPr');
+  const record = tblPr && wmlChildNamed(tblPr, 'tblPrChange');
+  const old = record && wmlChildNamed(record, 'tblPr');
+  const recorded = (member: OoxmlElement): boolean => {
+    const was = old && wmlChildNamed(old, member.localName);
+    return record !== undefined && (!was || !ooxmlTreesEqual(member, was));
+  };
   return [...ROW_EXCEPTION_MEMBERS].flatMap((name) => {
-    const member = (own && wmlChildNamed(own, name)) ?? (tblPr && wmlChildNamed(tblPr, name));
-    return member ? [member] : [];
+    const exception = own && wmlChildNamed(own, name);
+    if (exception) {
+      return [exception];
+    }
+
+    const member = tblPr && wmlChildNamed(tblPr, name);
+    return member && !recorded(member) ? [member] : [];
   });
 }
 
@@ -161,9 +173,22 @@ export function rowHeightAnchorEdits(
     ...row,
     children: [tblPrEx, ...row.children.filter((child) => child.id !== replaced?.id)],
   } as OoxmlElement;
+  const grid = recordedGrid(table, () => revisionAttributes(revisionId(), revision)[0]!, mint);
+  return grid ? { row: anchored, grid } : { row: anchored };
+}
+
+/**
+ * The table's grid with a `w:tblGridChange` that holds it unchanged, under the `@w:id` that `id`
+ * gives; undefined when the table has no grid or its grid holds a record already.
+ */
+export function recordedGrid(
+  table: OoxmlElement,
+  id: () => OoxmlAttribute,
+  mint: () => string
+): OoxmlElement | undefined {
   const grid = wmlChildNamed(table, 'tblGrid');
   if (!grid || wmlChildNamed(grid, 'tblGridChange')) {
-    return { row: anchored };
+    return undefined;
   }
 
   const columns = grid.children.filter((child) => child.kind !== 'textValue');
@@ -176,9 +201,9 @@ export function rowHeightAnchorEdits(
   );
 
   // `CT_Markup`: an `@w:id` and nothing else, as Word writes it
-  const [id] = revisionAttributes(revisionId(), revision);
-  const record = build(mint(), 'generic', 'tblGridChange', [id!], [snapshot]);
-  return { row: anchored, grid: { ...grid, children: [...grid.children, record] } as OoxmlElement };
+  const recordId = id();
+  const record = build(mint(), 'generic', 'tblGridChange', [recordId], [snapshot]);
+  return { ...grid, children: [...grid.children, record] } as OoxmlElement;
 }
 
 /** `part` with the row and the grid of `table` replaced by `edits`. */

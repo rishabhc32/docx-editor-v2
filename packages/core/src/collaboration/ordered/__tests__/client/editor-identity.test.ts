@@ -5,10 +5,10 @@
 // names the person.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { strFromU8, unzipSync, zipSync } from 'fflate';
+import { strFromU8, unzipSync } from 'fflate';
 import { writeOoxmlPackage } from '../../../../store/package/ooxml-package.ts';
 import type { OrderedLocalRoom } from '../../client/local-room.ts';
-import { openOrderedCheckpoint, openOrderedRoomFile } from '../../client/open.ts';
+import { openOrderedCheckpoint, openOrderedWordFile } from '../../client/open.ts';
 import { applyOrderedChange } from '../../change/apply.ts';
 import { writeOrderedCheckpoint } from '../../compose/checkpoint.ts';
 import {
@@ -17,10 +17,12 @@ import {
   writeOrderedPackage,
 } from '../../compose/package.ts';
 import type { OrderedPerson } from '../../model/person.ts';
+import { snapshotDifference } from '../../model/snapshot-compare.ts';
 import type { OrderedDocument } from '../../model/types.ts';
 import { OrderedRoom, OrderedRoomOpenError } from '../../room/room.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import { markOf } from '../change-apply-fixture.ts';
+import { wordBaseOfFile } from '../word-bases.ts';
 import { docx, p, t } from '../word-fixtures.ts';
 import {
   BODY,
@@ -31,6 +33,7 @@ import {
   localRoom,
   ORGANISER,
   PARTY,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -110,10 +113,8 @@ const noMedia = async (sha256: string): Promise<Uint8Array> => {
 
 /** The room's document as a checkpoint. */
 function checkpointOf(room: OrderedLocalRoom, file: number): Promise<Uint8Array> {
-  const { base } = openOrderedRoomFile(SOURCE, { file });
-  return collected((write) =>
-    writeOrderedCheckpoint(room.room.document, base, { media: noMedia, write })
-  );
+  const { base } = openOrderedWordFile(SOURCE, { file });
+  return collected((write) => writeOrderedCheckpoint(room.room.document, base, { write }));
 }
 
 /** The entries of a zip that hold `text`. */
@@ -211,7 +212,7 @@ describe('a room knows each person by ID', () => {
     const reopen = (entries: typeof log) => {
       try {
         new OrderedRoom({
-          document: openOrderedRoomFile(SOURCE, { file: 1 }).document,
+          document: openOrderedWordFile(SOURCE, { file: 1 }).document,
           applyChange: applyOrderedChange,
           policy: suggestionsOnlyPolicy(),
           now: () => 0,
@@ -251,13 +252,13 @@ describe('a room knows each person by ID', () => {
     await settle();
     converged(room, ana, ben, olga);
     const doc = room.room.document;
-    const { base } = openOrderedRoomFile(SOURCE, { file: 1 });
+    const { base } = openOrderedWordFile(SOURCE, { file: 1 });
     const exported = {
-      bytes: orderedPackageBytes(doc, base),
+      bytes: orderedPackageBytes(doc, base, roomMedia(room)),
       streamed: await collected((write) =>
         writeOrderedPackage(doc, base, { media: noMedia, write })
       ),
-      composed: writeOoxmlPackage(composeOrderedPackage(doc, base)),
+      composed: writeOoxmlPackage(composeOrderedPackage(doc, base, roomMedia(room))),
       editor: new Uint8Array(await ana.editor.save()),
     };
     for (const [form, bytes] of Object.entries(exported)) {
@@ -283,14 +284,17 @@ describe('a room knows each person by ID', () => {
       }
     }
 
-    // The checkpoint keeps them and the takeover, in its manifest only
+    // The checkpoint keeps them and the takeover in its item list, and nowhere else
     const checkpoint = await checkpointOf(room, 1);
     for (const person of [ANA, BEN, OLGA]) {
-      expect(entriesWith(checkpoint, person.id)).toEqual([MANIFEST]);
+      expect(strFromU8(checkpoint)).toContain(person.id);
     }
 
-    const manifest = JSON.parse(strFromU8(unzipSync(checkpoint)[MANIFEST] ?? new Uint8Array()));
-    expect(manifest.takeovers).toHaveLength(1);
+    const reopened = openOrderedCheckpoint(checkpoint, {
+      file: 2,
+      wordBase: wordBaseOfFile(SOURCE),
+    });
+    expect(snapshotDifference(doc, reopened.document)).toBe(null);
   });
 
   test('presence names the person by their Word name', async () => {
@@ -372,13 +376,21 @@ describe('a checkpoint keeps every person', () => {
   test('under its own file number, and as file 1 of the next room', async () => {
     const { room, checkpoint } = await suggested();
     expect(makers(room.room.document)).toEqual(EXPECTED);
-    expect(makers(openOrderedCheckpoint(checkpoint, { file: 3 }).document)).toEqual(EXPECTED);
-    expect(makers(openOrderedCheckpoint(checkpoint, { file: 1 }).document)).toEqual(EXPECTED);
+    for (const file of [3, 1]) {
+      const reopened = openOrderedCheckpoint(checkpoint, {
+        file,
+        wordBase: wordBaseOfFile(SOURCE),
+      });
+      expect(makers(reopened.document)).toEqual(EXPECTED);
+    }
   });
 
   test("the next room knows whose each suggestion is, and the file one is nobody's", async () => {
     const { checkpoint } = await suggested();
-    const next = localRoom(checkpoint, { policy: suggestionsOnlyPolicy() });
+    const next = localRoom(checkpoint, {
+      policy: suggestionsOnlyPolicy(),
+      wordBase: wordBaseOfFile(SOURCE),
+    });
     expect(makers(next.room.document)).toEqual(EXPECTED);
     const ana = await party(next, ANA, checkpoint);
     const other = await party(next, OTHER_ANA, checkpoint);
@@ -399,15 +411,5 @@ describe('a checkpoint keeps every person', () => {
     expect(refused(ana)).toEqual(['ordered-refused/nested']);
     expect(editorTexts(other)[1]).toBe('Reent Due in 30 days. net');
     converged(next, ana, other);
-  });
-
-  test('persons that do not fit the file are refused by name', async () => {
-    const { checkpoint } = await suggested();
-    const entries = unzipSync(checkpoint);
-    const manifest = strFromU8(entries[MANIFEST] ?? new Uint8Array());
-    entries[MANIFEST] = new TextEncoder().encode(manifest.replace('"org":"Acme"', '"org":"Other"'));
-    expect(() => openOrderedCheckpoint(zipSync(entries), { file: 1 })).toThrow(
-      'checkpoint-manifest'
-    );
   });
 });

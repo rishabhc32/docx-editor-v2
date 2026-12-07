@@ -10,6 +10,7 @@ import { storyParagraphs } from '../../../../store/package/story-blocks.ts';
 import { textboxStoriesInPart } from '../../../../store/package/textbox-stories.ts';
 import { openOrderedWordFile } from '../../client/open.ts';
 import { orderedViewParagraph } from '../../compose/compose.ts';
+import { orderedCards } from '../../decide.ts';
 import { isTextBoxStoryName } from '../../model/text-boxes.ts';
 import { bodyOf, docx, MATRIX_EXTRAS, MATRIX_ITEMS } from '../word-fixtures.ts';
 import {
@@ -261,8 +262,10 @@ describe("a party's new text box (groups 9.4 and 9.9)", () => {
     expect(pending.xml).toMatch(/<w:ins [^>]*w:author="Ana"[^>]*><w:r><w:drawing[ >]/);
     expect(pending.reopened.suggestions.size).toBe(2);
     expect(pending.text).toBe('Party text');
-    // The organiser accepts both: plain content on every copy, and in each save
-    for (const id of pendingOf(room, 'Ana')) olive.handle.session.requestDecision(id, 'accepted');
+    // The engine decides the words with the object that holds them, so one card holds both, and
+    // the organiser's accept of it gives plain content on every copy, and in each save
+    expect(orderedCards(room.room.document).map((card) => card.suggestions.length)).toEqual([2]);
+    olive.handle.session.requestDecision(pendingOf(room, 'Ana')[0] ?? '', 'accepted');
     await settle();
     checked(room, ana, olive);
     for (const person of [ana, olive]) {

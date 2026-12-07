@@ -21,8 +21,9 @@ import { isHidden } from '../model/document.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import type { OrderedDocument } from '../model/types.ts';
 import { withUndoRecord } from '../model/undo-record.ts';
-import { BODY, DATE } from './change-apply-fixture.ts';
-import { docx, p, R, t, W, WML_CT } from './word-fixtures.ts';
+import { itemsOverCards } from './card-plan.ts';
+import { BODY, DATE, FOOTNOTES } from './change-apply-fixture.ts';
+import { docx, MATRIX_EXTRAS, p, R, t, W, WML_CT } from './word-fixtures.ts';
 import { testPerson } from './test-persons.ts';
 
 /** Two plain paragraphs and no notes part. */
@@ -407,7 +408,8 @@ describe('notes (group 9.9)', () => {
     // As Word writes them: one `w:id` would read as one revision across the two parts
     expect(noteMark).not.toBe(bodyMark);
     // Opened again, the note's marks join the reference's suggestion, and the file is the same
-    const again = open(orderedPackageBytes(doc, base));
+    const file = orderedPackageBytes(doc, base);
+    const again = open(file);
     const parts = (one: OoxmlPackage) => ({ ...shape(one), '#rels': '' });
     expect(parts(composeOrderedPackage(again.doc, again.base))).toEqual(parts(pkg));
     const reference = [...again.doc.suggestions.keys()].find((id) =>
@@ -418,7 +420,9 @@ describe('notes (group 9.9)', () => {
     const card =
       reference === undefined ? [] : (orderedCardOf(again.doc, reference)?.suggestions ?? []);
     expect(card.length).toBeGreaterThan(0);
-    // Rejected, the note shows whole; the body's struck mark is a decision of its own
+    expect(itemsOverCards(again.doc, file)).toEqual([]);
+    // Rejected, the note shows whole, and the body's struck mark with the words beside it: Ana's
+    // one deletion over the paragraph break is one card, as the editor alone reviews it (join 6)
     apply(
       again.doc,
       'olive-1:2',
@@ -438,7 +442,7 @@ describe('notes (group 9.9)', () => {
     );
     const after = composeOrderedPackage(again.doc, again.base);
     expect(serializeOoxmlPart(after.parts.get(notes)!)).not.toContain('<w:del ');
-    expect(markIds(serializeOoxmlPart(after.parts.get(BODY)!))).toEqual([bodyMark]);
+    expect(markIds(serializeOoxmlPart(after.parts.get(BODY)!))).toEqual([]);
   });
 
   test("a new note's runs show inserted with its reference, as Word writes it", () => {
@@ -659,5 +663,39 @@ describe('a new note goes with its reference (group 9.9)', () => {
     // Taking the note back would take Olive's words back too: nothing changes
     expect(reason).toBe('others-in-row');
     expect([noteWords(doc), cardWords(doc)]).toEqual(["Per Ana's note.", before]);
+  });
+
+  // Found by a random room session: the organiser moved words of the file's note into a party's
+  // new note, then the party took the note back. The moved words stayed shown with no note, and
+  // the take-back put them into the next note, another person's new one.
+  test("a take-back of a new note takes the organiser's words in it, as a reject does", () => {
+    const file = docx(
+      p(t('The fee is 100 USD.') + '<w:r><w:footnoteReference w:id="1"/></w:r>') +
+        p(t('Due in 30 days.')),
+      MATRIX_EXTRAS
+    );
+    const run = (takeBack: (doc: OrderedDocument, note: string) => void) => {
+      const { doc, base } = open(file);
+      const note = newNote(doc, 'ana-1:1', 0, 7);
+      newNote(doc, 'bob-1:1', 1, 3, 'Bob');
+      const noteAt = (index: number, n: number) => {
+        const view = orderedViewParagraph(doc, FOOTNOTES, index);
+        if (!view) throw new Error(`no note paragraph ${index}`);
+        return orderedPlaceAt(view, n);
+      };
+      const ana = [3, 4].find((i) => orderedViewParagraph(doc, FOOTNOTES, i)?.mark.by === note);
+      // " net" of the file's note, after "Ana's" in Ana's note
+      const move = { from: noteAt(2, 14), to: noteAt(2, 18), place: noteAt(ana ?? -1, 6) };
+      apply(doc, 'olive-1:1', { kind: 'move', part: FOOTNOTES, mode: 'edit', ...move }, 'Olive');
+      expect(noteWords(doc)).toContain("Ana's net note.Bob's note.");
+      takeBack(doc, note);
+      expect(noteWords(doc)).toContain(" Fees are due of tax.Bob's note.");
+      return serializeOoxmlPart(composeOrderedPackage(doc, base).parts.get(FOOTNOTES)!);
+    };
+    const retracted = run((doc, note) =>
+      apply(doc, 'ana-1:2', { kind: 'retract', suggestions: [note] } as Body)
+    );
+    expect(retracted).not.toContain(' net');
+    expect(retracted).toBe(run((doc, note) => decide(doc, note, 'rejected')));
   });
 });

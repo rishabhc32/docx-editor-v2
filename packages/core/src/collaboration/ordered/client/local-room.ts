@@ -18,16 +18,18 @@ import { orderedBlobHash } from '../protocol/blobs.ts';
 import { OrderedRoom } from '../room/room.ts';
 import { isOrderedMediaBytes } from './media-check.ts';
 import type { OrderedMediaUploader } from './media-uploads.ts';
-import { openOrderedRoomFile } from './open.ts';
+import { openOrderedCheckpoint } from './open.ts';
 import type { OrderedConnection, OrderedConnectionEvents, OrderedTransport } from './transport.ts';
 
 /** How a local room is set up. @public */
 export interface OrderedLocalRoomOptions {
   /** The room's name, as `hello` names it. */
   readonly room: string;
-  /** The room's Word file, or a room checkpoint (`writeOrderedCheckpoint`), and its number. */
-  readonly wordFile: Uint8Array;
+  /** The room's file, a room checkpoint (`writeOrderedCheckpoint`), and its number. */
+  readonly roomFile: Uint8Array;
   readonly file: number;
+  /** The room's base the checkpoint names (`orderedCheckpointBase`). */
+  readonly wordBase: Uint8Array;
   /**
    * The media the room's storage holds from the start, by SHA-256: the pictures a checkpoint
    * names (`orderedPackageMedia` of the Word file it came from).
@@ -89,7 +91,8 @@ export class OrderedLocalRoom {
   }
 
   #open(log: readonly OrderedStampedChange[]): OrderedRoom {
-    const { document } = openOrderedRoomFile(this.#options.wordFile, { file: this.#options.file });
+    const { roomFile, file, wordBase } = this.#options;
+    const { document } = openOrderedCheckpoint(roomFile, { file, wordBase });
     return new OrderedRoom({
       document,
       applyChange: applyOrderedChange,
@@ -181,7 +184,7 @@ export class OrderedLocalRoom {
     };
   }
 
-  /** Where the room's files are: its Word files and its media. */
+  /** Where the room's files are: its checkpoints and its media. */
   #roomPath(): string {
     return `/ordered/${encodeURIComponent(this.#options.room)}/`;
   }

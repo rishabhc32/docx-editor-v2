@@ -10,16 +10,24 @@ import {
 import { build } from '../../../store/store/tree-op-tracked.ts';
 import { applyTreeOp } from '../../../store/store/tree-op-apply.ts';
 import { withStoryBlocks } from '../compose/paragraph-ops.ts';
+import { madeOverWhere } from '../compose/properties.ts';
 import {
   bodySectionNode,
   isSectionItem,
   markSection,
   orderedSectionsOf,
+  sectionOpKeeps,
   sectionRecordsOf,
   sectionWithoutPendingWrites,
   type OrderedSectionView,
 } from '../compose/sections.ts';
-import { insertedPending, itemAt, pendingByOther, statusOf } from '../model/document.ts';
+import {
+  insertedPending,
+  itemAt,
+  pendingByOther,
+  statusOf,
+  storyOfItem,
+} from '../model/document.ts';
 import { nextSeq, relabel } from '../model/mutations.ts';
 import type { OrderedMaker } from '../model/person.ts';
 import { addressLabel, OrderedRefusal } from '../model/refusal.ts';
@@ -32,9 +40,9 @@ import type {
   OrderedPropertyRecord,
   OrderedSuggestion,
 } from '../model/types.ts';
-import { refuseLockedAt } from '../placement.ts';
+import { paragraphOfItem, refuseLockedAt } from '../locked-content.ts';
 import { pendingOwn, scratchCompose, suggestionFor, withNewIds, type Ctx } from './context.ts';
-import { withTakeOver } from './text.ts';
+import { withPropertyRecord } from './text.ts';
 
 /**
  * A story's sections as they show now, counted as the engine counts them, so a change that
@@ -63,17 +71,23 @@ export function sectionAt(
 }
 
 /**
- * The record list with `record` added. A pending record of another author on the same section
- * is taken over (policy 2: Word keeps one `w:sectPrChange` for each section); a direct edit
- * takes over none, and a section break's own record stays with its mark.
+ * The record list with `record` added, as for other properties (`withPropertyRecord`). A pending
+ * record of another author on the same section is taken over (policy 2: Word keeps one
+ * `w:sectPrChange` for each section); a direct write takes over none and names the pending
+ * records it was made over, whose reject takes it away. A section break's own record stays with
+ * its mark, and a header or footer reference is in no change record (`CT_SectPrBase`, ECMA-376
+ * Part 1, §17.13.5.32), so no reject takes it away.
  */
 function withSectionRecord(
   ctx: Ctx,
-  props: readonly OrderedPropertyRecord[],
+  holder: OrderedItem,
   record: OrderedSectionRecord
 ): OrderedPropertyRecord[] {
-  if (ctx.direct || record.untracked === true) return [...props, record];
-  return withTakeOver(ctx, props, record, (kept) => kept.target !== 'sectPr' || isOwnBreak(kept));
+  if (record.untracked === true || record.op.op === 'reference') {
+    return [...holder.props, record];
+  }
+
+  return withPropertyRecord(ctx, holder, record);
 }
 
 /** A section break's own record on its author's new mark: untracked, it is no change record. */
@@ -101,7 +115,7 @@ export function addSectionWrite(
     ...(flags.untracked === true ? { untracked: true } : {}),
     ...(flags.keptOnReject === true ? { keptOnReject: true } : {}),
   };
-  relabel(ctx.doc, ctx.story, holder, { props: withSectionRecord(ctx, holder.props, record) });
+  relabel(ctx.doc, ctx.story, holder, { props: withSectionRecord(ctx, holder, record) });
 }
 
 /** The engine's own check of a page setup write on one section as it shows now; refused by name. */
@@ -118,22 +132,48 @@ function checkPage(
 }
 
 /**
+ * One write to each of `sections`, for one suggestion: `into` when given, else the edit's own. A
+ * write that leaves a section as it shows (`sectionOpKeeps`) makes no record, so a press that
+ * changes nothing makes no suggestion, a direct one too. Returns the suggestion that holds the
+ * writes, if any.
+ */
+export function addSectionWrites(
+  ctx: Ctx,
+  sections: readonly OrderedSectionView[],
+  op: OrderedSectionOp,
+  into: OrderedSuggestion | null
+): string | null {
+  const shown = scratchCompose(ctx.doc, ctx.story, 'section');
+  const written = sections.filter(
+    (section) => !sectionOpKeeps(shown, section.sectPr, op, ctx.attribution)
+  );
+  if (written.length === 0) {
+    return into?.id ?? null;
+  }
+
+  const suggestion = into ?? suggestionFor(ctx);
+  for (const section of written) {
+    addSectionWrite(ctx, section.holder, op, suggestion);
+  }
+
+  return suggestion.id;
+}
+
+/**
  * Page size, orientation and margins (`setSectionProperties`) on the sections the document has
  * now: every one, the body's own too when the file wrote none (the engine mints it), or with
  * `pageAt` the one that governs that paragraph (a paragraph a join took is in the section of the
  * paragraph it joined). Each is checked as the engine checks it. Suggested, it records the
- * section before it (`w:sectPrChange`).
+ * section before it (`w:sectPrChange`). Returns the suggestion that holds the writes, if any.
  */
 export function setPageSetup(
   ctx: Ctx,
   pageAt: OrderedItemAddress | null,
   op: Extract<OrderedSectionOp, { op: 'page' }>
-): string {
+): string | null {
   const named = pageSetupSections(ctx, pageAt);
   for (const section of named) checkPage(ctx, section, op);
-  const suggestion = suggestionFor(ctx);
-  for (const section of named) addSectionWrite(ctx, section.holder, op, suggestion);
-  return suggestion.id;
+  return addSectionWrites(ctx, named, op, null);
 }
 
 /** A story and its document, as a page setup reads them. */
@@ -231,16 +271,18 @@ function governing(
 }
 
 /**
- * A different first page, and the header and footer distances, on one section. Suggested, it
- * records the section before it (`w:sectPrChange`), as page setup does.
+ * A different first page, and the header and footer distances, on the sections whose holders are
+ * at `addresses`, for `into` when given. Suggested, it records the section before it
+ * (`w:sectPrChange`), as page setup does. Returns the suggestion that holds the writes, if any.
  */
 export function setFurnitureOptions(
   ctx: Ctx,
-  address: OrderedItemAddress,
+  addresses: readonly OrderedItemAddress[],
   op: Extract<OrderedSectionOp, { op: 'furniture' }>,
-  suggestion: OrderedSuggestion
-): void {
-  addSectionWrite(ctx, sectionAt(ctx, address).section.holder, op, suggestion);
+  into: OrderedSuggestion | null
+): string | null {
+  const sections = addresses.map((address) => sectionAt(ctx, address).section);
+  return addSectionWrites(ctx, sections, op, into);
 }
 
 /**
@@ -269,6 +311,12 @@ export function insertSectionBreak(
   const sections = sectionsNow(ctx);
   if (sections.some((s) => s.holder === mark))
     throw new OrderedRefusal('engine-refused', 'setSectionMark: the paragraph ends a section');
+
+  // No section ends inside a table cell: Word writes none there, and the engine refuses it
+  if (paragraphOfItem(ctx, mark)?.blocks.some((block) => block.token === 'tbl')) {
+    throw new OrderedRefusal('engine-refused', 'setSectionMark: the paragraph is in a table');
+  }
+
   const own = pendingOwn(ctx, mark.by);
   const onOwnMark = own !== null && insertedPending(ctx.doc, mark);
   if (!ctx.direct && !onOwnMark)
@@ -281,16 +329,7 @@ export function insertSectionBreak(
     untracked: onOwnMark,
   });
 
-  // The pending tracked writes on the section go with its copy, under their own suggestions
-  // (an untracked one is in the copy already)
-  for (const record of sectionRecordsOf(governing.holder)) {
-    if (statusOf(ctx.doc, record.suggestion) === 'pending' && !isOwnBreak(record)) {
-      relabel(ctx.doc, ctx.story, mark, {
-        props: [...mark.props, { ...record, seq: nextSeq(ctx.doc) }],
-      });
-    }
-  }
-
+  copyPendingWrites(ctx.doc, ctx.story, governing.holder, mark);
   if (type !== undefined && breakTypeOf(governing) !== type)
     addSectionWrite(
       ctx,
@@ -300,6 +339,56 @@ export function insertSectionBreak(
       onOwnMark ? { untracked: true, keptOnReject: true } : {}
     );
   return suggestion.id;
+}
+
+/**
+ * The pending tracked writes on the section `from` holds go with its copy on `mark`, under their
+ * own suggestions (an untracked one is in the copy already), with the direct writes made over
+ * them, as the engine's clone keeps the section's change record.
+ */
+function copyPendingWrites(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  from: OrderedItem,
+  mark: OrderedItem
+): void {
+  const records = sectionRecordsOf(from);
+  const pending = (suggestion: string) => statusOf(doc, suggestion) === 'pending';
+  for (const record of records) {
+    const tracked = pending(record.suggestion) && !isOwnBreak(record);
+    if (tracked || madeOverWhere(record, records, pending)) {
+      relabel(doc, story, mark, { props: [...mark.props, { ...record, seq: nextSeq(doc) }] });
+    }
+  }
+}
+
+/**
+ * The section breaks of a direct `suggestion` its author took back or made again (`revert`).
+ * Taken back, a break takes every other record on its section with it: they write on a section
+ * that is gone, as the editor's undo takes the section with its change record. Made again, it
+ * copies the pending tracked writes of the section it cuts again, as the break did.
+ */
+export function settleRevertedBreaks(doc: OrderedDocument, suggestion: string): void {
+  const breaks = [...(doc.labelled.get(suggestion) ?? [])].filter((item) =>
+    sectionRecordsOf(item).some(
+      (record) =>
+        record.suggestion === suggestion && record.kind === 'sectionOp' && record.op.op === 'mark'
+    )
+  );
+  for (const mark of breaks) {
+    const story = storyOfItem(doc, mark);
+    if (story === null) {
+      continue;
+    }
+
+    if (statusOf(doc, suggestion) === 'rejected') {
+      const props = mark.props.filter((r) => r.target !== 'sectPr' || r.suggestion === suggestion);
+      relabel(doc, story, mark, { props });
+    } else {
+      const others = sectionsOfStory(doc, story).filter((section) => section.holder !== mark);
+      copyPendingWrites(doc, story, governingSection(story, others, mark).holder, mark);
+    }
+  }
 }
 
 /**

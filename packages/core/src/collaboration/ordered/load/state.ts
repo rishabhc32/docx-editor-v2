@@ -9,11 +9,16 @@ import {
 import { DEFAULT_LIMITS } from '../../../store/runtime/limits.ts';
 import { MAX_XML_DEPTH } from '../../../store/package/xml-reader.ts';
 import { noteCommentMarker } from '../model/comments.ts';
-import { createOrderedItem, NOT_WITHIN, type OrderedItemInit } from '../model/document.ts';
+import {
+  createOrderedItem,
+  isLabelled,
+  NOT_WITHIN,
+  type OrderedItemInit,
+} from '../model/document.ts';
 import { newSuggestion } from '../model/mutations.ts';
-import type { OrderedPerson } from '../model/person.ts';
+import { isControl } from '../model/prompt-marks.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
-import { REVISION_ROLE, seedRevisionId } from '../model/revision-ids.ts';
+import { REVISION_ROLE, seedRevisionId, suggestionOfRevision } from '../model/revision-ids.ts';
 import { recordUndo } from '../model/undo-record.ts';
 import {
   tokenSpace,
@@ -36,14 +41,18 @@ export interface Labels {
 
 export const NO_LABELS: Labels = { by: null, dels: [], move: null, within: NOT_WITHIN };
 
-/** Labels for the content of a row or cell whose own markers are `own`. */
+/**
+ * Labels for the content of a row or cell whose own markers are `own`. A suggestion is named
+ * once: a row and its cell struck by one suggestion strike its content once.
+ */
 export function contentLabels(labels: Labels, own: Labels): Labels {
   if (own.by === null && own.dels.length === 0) return labels;
+  const { by, dels } = labels.within;
   return {
     ...labels,
     within: {
-      by: own.by === null ? labels.within.by : [...labels.within.by, own.by],
-      dels: [...labels.within.dels, ...own.dels],
+      by: own.by === null || by.includes(own.by) ? by : [...by, own.by],
+      dels: [...dels, ...own.dels.filter((id) => !dels.includes(id))],
     },
   };
 }
@@ -72,8 +81,8 @@ function bounded(value: number | undefined, ceiling: number): number {
 
 /**
  * File revisions as suggestions: one suggestion for each revision triple (`w:id`, `w:author`,
- * `w:date`), the identity the engine decides a revision by. Each one keeps the file's `w:id`
- * for the role it was read in, so compose writes it back.
+ * `w:date`), the identity the engine decides a revision by. Each one keeps the file's `w:id` for
+ * the role it was read in, so compose writes it back.
  */
 export class RevisionReader {
   private readonly doc: OrderedDocument;
@@ -81,36 +90,57 @@ export class RevisionReader {
   private readonly byMove = new Map<string, string>();
   /** Every revision is this suggestion (an engine-built template), and no `w:id` is kept. */
   private readonly fixed: string | undefined;
-  /** The persons a room checkpoint names by revision `w:id`; a file's own revision has none. */
-  private readonly persons: ReadonlyMap<string, OrderedPerson>;
+  /** A prompt the glossary kept: its marks read as `suggestionOfRevision` reads them. */
+  private readonly prompt: boolean;
 
-  constructor(
-    doc: OrderedDocument,
-    fixed?: string,
-    persons: ReadonlyMap<string, OrderedPerson> = new Map()
-  ) {
+  /** A reader of a document's revisions. */
+  constructor(doc: OrderedDocument, fixed?: string, prompt = false) {
     this.doc = doc;
     this.fixed = fixed;
-    this.persons = persons;
+    this.prompt = prompt;
   }
 
   /**
-   * The suggestion for one revision element, its `w:id` kept for `role`. Both halves of a named
-   * move (`move`) by one author are one suggestion: the engine decides them together.
+   * A reader of a prompt the glossary kept: a mark a load read or the room wrote for a
+   * suggestion's role is that suggestion's, as a reopen reads it, also with the attribution the
+   * load read when a change gave the suggestion another (`suggestionOfRevision`). Another
+   * insertion or deletion is a suggestion of its own, as a load reads one: the engine shows the
+   * block again whole, its marks too, as a decision before a reopen does (a file's pending
+   * deletion in the prompt). Every other one is `fixed`.
    */
-  suggestionFor(revision: OoxmlElement, role: string, move?: string): string {
-    if (this.fixed !== undefined) return this.fixed;
+  static forPrompt(doc: OrderedDocument, fixed: string): RevisionReader {
+    return new RevisionReader(doc, fixed, true);
+  }
+
+  /**
+   * The suggestion for one revision element, its `w:id` kept for `role` (or the role it gives
+   * that suggestion). Both halves of a named move (`move`) by one author are one suggestion: the
+   * engine decides them together.
+   */
+  suggestionFor(
+    revision: OoxmlElement,
+    role: string | ((suggestion: string) => string),
+    move?: string
+  ): string {
+    const triple = tripleOf(revision);
+    const known = this.prompt ? suggestionOfRevision(this.doc, revision) : undefined;
+    const content = this.prompt && (isWml(revision, 'ins') || isWml(revision, 'del'));
+    if (this.fixed !== undefined && known === undefined && !content) {
+      return this.fixed;
+    }
+
     const author = attributeOf(revision, 'author') ?? '';
     const date = attributeOf(revision, 'date');
-    const triple = tripleOf(revision);
     const moveKey = move === undefined ? undefined : `${move}\u0000${author}`;
     let suggestion =
-      this.byTriple.get(triple) ?? (moveKey === undefined ? undefined : this.byMove.get(moveKey));
+      this.byTriple.get(triple) ??
+      known ??
+      (moveKey === undefined ? undefined : this.byMove.get(moveKey));
     if (suggestion === undefined) {
       const attributes = otherAttributes(revision);
       suggestion = newSuggestion(this.doc, {
         author,
-        person: this.persons.get(attributeOf(revision, 'id') ?? '') ?? null,
+        person: null,
         ...(date === undefined ? {} : { date }),
         ...(attributes.length > 0 ? { attributes } : {}),
       }).id;
@@ -118,7 +148,8 @@ export class RevisionReader {
 
     this.byTriple.set(triple, suggestion);
     if (moveKey !== undefined && !this.byMove.has(moveKey)) this.byMove.set(moveKey, suggestion);
-    seedRevisionId(this.doc, suggestion, role, revision);
+    const kept = typeof role === 'string' ? role : role(suggestion);
+    seedRevisionId(this.doc, suggestion, kept, revision);
     return suggestion;
   }
 
@@ -153,25 +184,33 @@ export class RevisionReader {
 
 /** A revision mark's identity: its `w:id`, author and date. */
 function tripleOf(revision: OoxmlElement): string {
-  const id = attributeOf(revision, 'id');
-  const date = attributeOf(revision, 'date');
-  return `${id ?? ''}\u0000${attributeOf(revision, 'author') ?? ''}\u0000${date ?? '\u0001'}`;
+  return revisionTriple(
+    attributeOf(revision, 'id') ?? '',
+    attributeOf(revision, 'author') ?? '',
+    attributeOf(revision, 'date')
+  );
 }
+
+const revisionTriple = (id: string, author: string, date: string | undefined): string =>
+  `${id}\u0000${author}\u0000${date ?? '\u0001'}`;
 
 /** Most other attributes kept from one revision mark. */
 const MAX_OTHER_ATTRIBUTES = 8;
 const TRIPLE = new Set(['id', 'author', 'date']);
 
+/** Whether an attribute is of a revision mark's triple: `w:id`, `w:author` or `w:date`. */
+const isTripleAttribute = ({ namespaceUri, localName }: OoxmlAttribute): boolean =>
+  namespaceUri === WML_NAMESPACE_URI && TRIPLE.has(localName);
+
 /** A revision mark's attributes past its triple, such as `w16du:dateUtc`. */
 function otherAttributes(revision: OoxmlElement): OoxmlAttribute[] {
-  return revision.attributes
-    .filter((a) => !(a.namespaceUri === WML_NAMESPACE_URI && TRIPLE.has(a.localName)))
-    .slice(0, MAX_OTHER_ATTRIBUTES);
+  return revision.attributes.filter((a) => !isTripleAttribute(a)).slice(0, MAX_OTHER_ATTRIBUTES);
 }
 
-/** A move range a file opened and the wrappers after it belong to. */
+/** The move ranges a file opened, still open, and the wrappers after them belong to. */
 export interface MoveRange {
-  name: string | null;
+  /** Each open range's start `w:id` and move name, the innermost last. */
+  readonly open: { readonly id: string | undefined; readonly name: string | null }[];
   /**
    * The range start that waits for the move's first wrapper, its `w:id` and attributes kept for
    * that wrapper's suggestion.
@@ -179,13 +218,18 @@ export interface MoveRange {
   start: OoxmlElement | null;
   /** The range start's item, labelled once the first wrapper names the move's suggestion. */
   startIndex: number | null;
-  /** The suggestion of the move's last wrapper: the range end's. */
+  /** The suggestion of the move's last wrapper: the range end's when its `w:id` names no start. */
   last: string | null;
+  /** Each range's suggestion, by its start's `w:id`: a range end names its start by that id. */
+  readonly byId: Map<string, string>;
 }
+
+/** The move name of the innermost open range: null when no range is open or it has no name. */
+export const openMoveName = (range: MoveRange): string | null => range.open.at(-1)?.name ?? null;
 
 /** The move's name: its range's, or one per author when the file names none. */
 export function moveName(range: MoveRange, node: OoxmlElement): string {
-  return range.name ?? `mv:${attributeOf(node, 'author') ?? ''}`;
+  return openMoveName(range) ?? `mv:${attributeOf(node, 'author') ?? ''}`;
 }
 
 /** One story's load. */
@@ -205,7 +249,7 @@ export interface LoadState {
    * The roles of the story's paragraph marks, and of its inserted runs (`run`); a notes part has
    * its own.
    */
-  readonly markRoles: { readonly insert: string; readonly delete: string; readonly run: string };
+  readonly markRoles: MarkerRoles & { readonly run: string };
 }
 
 export function newLoadState(
@@ -223,8 +267,8 @@ export function newLoadState(
     revisions,
     budget,
     prompts: new Set(),
-    moveFrom: { name: null, start: null, startIndex: null, last: null },
-    moveTo: { name: null, start: null, startIndex: null, last: null },
+    moveFrom: { open: [], start: null, startIndex: null, last: null, byId: new Map() },
+    moveTo: { open: [], start: null, startIndex: null, last: null, byId: new Map() },
     home: null,
   };
 }
@@ -257,9 +301,55 @@ export function loadInEdit<T>(doc: OrderedDocument, load: () => T): T {
   return value;
 }
 
+/**
+ * Mark a control's prompt once the control is loaded: its open item (at `first - 1`) and each
+ * item from `first` on that `inPrompt` takes. A control inside the prompt keeps its own items,
+ * as a control the room puts in a prompt keeps them (`ownItems`): only its open item is marked,
+ * and its content stays its own, shown or not by its own rule. The edges of a link or another
+ * container in the prompt are not marked, as the room makes a new link round prompt words: only
+ * a control's open item reads as a control that holds a prompt.
+ */
+export function markPrompt(
+  state: LoadState,
+  first: number,
+  inPrompt: (item: OrderedItem) => boolean
+): void {
+  state.prompts.add(first - 1);
+  let inner: string | undefined;
+  for (let k = first; k < state.items.length; k += 1) {
+    const item = state.items[k];
+    if (!item) {
+      continue;
+    }
+
+    if (inner !== undefined) {
+      if (item.kind === 'close' && item.pair === inner) {
+        inner = undefined;
+      }
+
+      continue;
+    }
+
+    if (isControl(item)) {
+      state.prompts.add(k);
+      inner = item.pair;
+    } else if (item.kind !== 'open' && item.kind !== 'close' && inPrompt(item)) {
+      state.prompts.add(k);
+    }
+  }
+}
+
 /** The story's items, each of a control's prompt units marked as such. */
 export function itemsWithPrompts(state: LoadState): OrderedItem[] {
   return state.items.map((item, k) => (state.prompts.has(k) ? { ...item, prompt: true } : item));
+}
+
+/**
+ * A story's loaded items, each one the file labelled marked `rebuilt`: a take-back takes its
+ * labels off, but its loaded paragraph still shows the file's record.
+ */
+export function withFileLabels(items: readonly OrderedItem[]): OrderedItem[] {
+  return items.map((item) => (isLabelled(item) ? { ...item, rebuilt: true } : item));
 }
 
 /** Refuse a walk past the depth limit. */
@@ -345,20 +435,22 @@ export function markerLabels(
   state: LoadState,
   properties: OoxmlElement | undefined,
   outer: Labels,
-  roles: { readonly insert: string; readonly delete: string }
+  roles: MarkerRoles
 ): Labels {
   if (!properties) return outer;
   let by = outer.by;
   let move = outer.move;
   const dels = [...outer.dels];
+  const insertRole = (suggestion: string) =>
+    outer.within.by.includes(suggestion) ? roles.insertWithin : roles.insert;
   for (const child of properties.children) {
     if (child.kind === 'textValue') continue;
     if (isWml(child, 'ins') || isWml(child, 'cellIns')) {
-      by = state.revisions.suggestionFor(child, roles.insert);
+      by = state.revisions.suggestionFor(child, insertRole);
     } else if (isWml(child, 'del') || isWml(child, 'cellDel')) {
       dels.push(state.revisions.suggestionFor(child, roles.delete));
     } else if (isWml(child, 'moveTo')) {
-      by = state.revisions.suggestionFor(child, roles.insert);
+      by = state.revisions.suggestionFor(child, insertRole);
       move = moveName(state.moveTo, child);
     } else if (isWml(child, 'moveFrom')) {
       dels.push(state.revisions.suggestionFor(child, roles.delete));
@@ -369,19 +461,36 @@ export function markerLabels(
   return { by, dels, move, within: outer.within };
 }
 
+/**
+ * The roles a container's or a mark's markers are read for, as compose writes them: an insertion
+ * by a suggestion that also made a container it is in takes `insertWithin` (a mark in a cell of
+ * a new row takes the row's `w:id`).
+ */
+interface MarkerRoles {
+  readonly insert: string;
+  readonly insertWithin: string;
+  readonly delete: string;
+}
+
 /** The roles of a row's or a cell's markers. */
-export const ROW_ROLES = { insert: REVISION_ROLE.rowInsert, delete: REVISION_ROLE.rowDelete };
+export const ROW_ROLES = {
+  insert: REVISION_ROLE.rowInsert,
+  insertWithin: REVISION_ROLE.rowInsert,
+  delete: REVISION_ROLE.rowDelete,
+};
 
 /** The roles of a paragraph mark's markers. */
 export const MARK_ROLES = {
   insert: REVISION_ROLE.markInsert,
+  insertWithin: REVISION_ROLE.rowInsert,
   delete: REVISION_ROLE.markDelete,
   run: REVISION_ROLE.insert,
 };
 
-/** The roles of a paragraph mark's markers in a notes part. */
+/** The roles of a paragraph mark's markers in a notes part: a note's own, inside a table too. */
 export const NOTE_MARK_ROLES = {
   insert: REVISION_ROLE.noteMarkInsert,
+  insertWithin: REVISION_ROLE.noteMarkInsert,
   delete: REVISION_ROLE.noteMarkDelete,
   run: REVISION_ROLE.noteInsert,
 };

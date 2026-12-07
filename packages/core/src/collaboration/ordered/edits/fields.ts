@@ -1,5 +1,6 @@
 // Fields and bookmarks (group 9.5): each writes what the engine's own op writes.
 
+import { ooxmlTreesEqual } from '../../../store/package/ooxml-serialize.ts';
 import { bookmarkNameKey } from '../../../store/package/bookmark-names.ts';
 import { FIELD_ATOM_CHAR, isFldChar, isFldSimpleNode } from '../../../store/package/field-nodes.ts';
 import { findNode } from '../../../store/package/ooxml-edit.ts';
@@ -8,6 +9,7 @@ import { bookmarkPairNodes } from '../../../store/package/toc-build.ts';
 import { pageFieldContentBuilders } from '../../../store/store/tree-op-fields.ts';
 import { build } from '../../../store/store/tree-op-tracked.ts';
 import type { TreeDocOp } from '../../../store/store/tree-op-types.ts';
+import { refuseFieldInField } from '../field-depth.ts';
 import {
   createOrderedItem,
   insertedPending,
@@ -17,9 +19,15 @@ import {
 } from '../model/document.ts';
 import { insertItems, splitItem } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
-import type { OrderedFieldPiece, OrderedItem } from '../model/types.ts';
+import {
+  holdsRunFormat,
+  type OrderedDocument,
+  type OrderedFieldPiece,
+  type OrderedItem,
+} from '../model/types.ts';
 import { attributeOf, withChildren } from '../ooxml-nodes.ts';
-import { firstItemOf, isTableOfContents, refuseLocked } from '../placement.ts';
+import { firstItemOf } from '../placement.ts';
+import { isTableOfContents, refuseLocked } from '../locked-content.ts';
 import { strikeItems, suggestionFor, withNewIds, type Ctx } from './context.ts';
 import { directInsert, settle } from './direct.ts';
 import { freshDecimal, newMarkerItem } from './marker.ts';
@@ -89,7 +97,7 @@ export function insertPageField(
 ): string | null {
   const pieces = pageFieldPieces(ctx, field);
   if (ctx.direct) {
-    directInsert(ctx, at.paragraph, at.offset, '', pieces);
+    directInsert(ctx, at.paragraph, at.offset, '', { pieces });
     return null;
   }
 
@@ -201,7 +209,10 @@ function engineRewrite(
   const after = findNode(scratch, paragraph.id);
   if (!after || after.kind === 'textValue')
     throw new OrderedRefusal('engine-refused', `${op(paragraph.id, fieldNodeId).op}: no field`);
-  if (after.children === paragraph.children) return null;
+  if (ooxmlTreesEqual(after, paragraph)) {
+    return null;
+  }
+
   return formOf(ctx, item, after.children);
 }
 
@@ -234,7 +245,11 @@ function replaceField(ctx: Ctx, item: OrderedItem, form: FieldForm): string {
     ...(item.bare ? { bare: true } : {}),
   });
   insertItems(ctx.doc, ctx.story, item, [copy]);
-  if (ctx.direct) settle(ctx.doc, suggestion.id);
+  refuseFieldInField(ctx, [copy]);
+  if (ctx.direct) {
+    settle(ctx, suggestion.id);
+  }
+
   return suggestion.id;
 }
 
@@ -366,7 +381,10 @@ export function setRunText(ctx: Ctx, units: readonly OrderedItem[], text: string
     insertItems(ctx.doc, ctx.story, last, [copy]);
   }
 
-  if (ctx.direct) settle(ctx.doc, suggestion.id);
+  if (ctx.direct) {
+    settle(ctx, suggestion.id);
+  }
+
   return suggestion.id;
 }
 
@@ -488,7 +506,7 @@ export function editBookmark(
     ]);
   }
 
-  settle(ctx.doc, suggestion.id);
+  settle(ctx, suggestion.id);
   return suggestion.id;
 }
 
@@ -511,4 +529,29 @@ export function bookmarkParagraph(
   insertItems(ctx.doc, ctx.story, ctx.story.tree.prev(p.mark), [
     newMarkerItem(ctx, p, pair.end, { by: suggestion }),
   ]);
+}
+
+/**
+ * Refuse a pending suggestion that inserts or strikes a simple field with no result run: a
+ * `w:ins` or `w:del` cannot hold a `w:fldSimple` (`CT_RunTrackChange`, ECMA-376 Part 1
+ * §17.13.5), so its mark goes around the field's runs, and with none the Word file has no place
+ * for it (`untracked-only`). A direct edit adds or removes the field with no mark.
+ */
+export function refuseMarkedEmptyFields(
+  doc: OrderedDocument,
+  suggestions: readonly string[]
+): void {
+  for (const id of suggestions) {
+    if (!isPending(doc, id)) {
+      continue;
+    }
+
+    for (const item of doc.labelled.get(id) ?? []) {
+      const marked = item.by === id || item.dels.includes(id);
+      const field = item.node?.kind !== 'textValue' && item.node?.localName === 'fldSimple';
+      if (marked && field && !holdsRunFormat(item)) {
+        throw new OrderedRefusal('untracked-only', 'a simple field with no result has no mark');
+      }
+    }
+  }
 }

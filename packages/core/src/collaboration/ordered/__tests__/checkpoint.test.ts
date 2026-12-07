@@ -1,6 +1,7 @@
-// Room checkpoints (design D14): the Word file without its media parts, which a manifest names by
-// reference. A checkpoint loads with no media bytes, and a document loaded from it composes and
-// saves as one loaded from the Word file does, byte for byte.
+// Room checkpoints (design D14): a checkpoint holds no bytes of the media the room's storage holds,
+// and names them by reference. It loads with no media bytes, and a document loaded from it
+// composes and saves as one loaded from the Word file does, byte for byte. A room file of version 5
+// or older is refused by name.
 
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -8,7 +9,6 @@ import { join } from 'node:path';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import {
   openOrderedCheckpoint,
-  openOrderedRoomFile,
   openOrderedWordFile,
   OrderedWordFileError,
   type OrderedWordFile,
@@ -31,11 +31,13 @@ import type { OrderedChange } from '../change/types.ts';
 import { allowWritersPolicy } from '../room/policy.ts';
 import { OrderedRoom } from '../room/room.ts';
 import { apply, at, BODY, EDIT } from './change-apply-fixture.ts';
+import { folded, reopened } from './fold-check.ts';
 import { actor } from './room-harness.ts';
 import { EMBEDDED_SOURCE, EMBEDDED_WORKBOOK, INK } from './client/paste-embedded-harness.ts';
 import { OBJECT_SOURCE } from './client/paste-objects-harness.ts';
 import { docx, MATRIX_EXTRAS, p, pictureRun, R, RED_PNG, t } from './word-fixtures.ts';
 import { testPerson } from './test-persons.ts';
+import { wordBaseOfFile } from './word-bases.ts';
 
 const FIXTURES = join(import.meta.dir, '../../../../../../e2e/fixtures');
 const MANIFEST = 'ordered-checkpoint.json';
@@ -90,26 +92,14 @@ function storeOf(media: Iterable<Uint8Array>) {
   };
 }
 
-/** A document's checkpoint, written with media read from `store`. */
-function checkpointOf(file: OrderedWordFile, store = storeOf([])): Promise<Uint8Array> {
-  return collected((write) =>
-    writeOrderedCheckpoint(file.document, file.base, { media: store.read, write })
-  );
+/** A document's checkpoint. */
+function checkpointOf(file: OrderedWordFile): Promise<Uint8Array> {
+  return collected((write) => writeOrderedCheckpoint(file.document, file.base, { write }));
 }
 
 /** The Word file `writeOrderedPackage` writes. */
 const streamed = (file: OrderedWordFile, store: ReturnType<typeof storeOf>) =>
   collected((write) => writeOrderedPackage(file.document, file.base, { media: store.read, write }));
-
-const manifestOf = (checkpoint: Uint8Array) =>
-  JSON.parse(strFromU8(unzipSync(checkpoint)[MANIFEST] ?? new Uint8Array())) as {
-    format: string;
-    version: number;
-    media: { part: string; sha256: string; contentType: string; size: number; entry: number }[];
-    persons: unknown[];
-    takeovers: unknown[];
-    suggestions: unknown[];
-  };
 
 function expectSameBytes(actual: Uint8Array, expected: Uint8Array): void {
   expect(actual.length).toBe(expected.length);
@@ -184,7 +174,8 @@ describe('orderedPackageMedia lists the parts a checkpoint names', () => {
       '/word/media/red.png',
     ]);
 
-    const inside = Object.keys(unzipSync(await checkpointOf(file)));
+    const { partBytes } = reopened(await checkpointOf(file), file.base, 2).base;
+    const inside = [...partBytes.keys()].map((part) => part.slice(1));
     for (const name of [
       'word/media/empty.png',
       'word/media/photo.wdp',
@@ -210,54 +201,14 @@ function withRootRelationship(bytes: Uint8Array, relationship: string): Uint8Arr
   return zipSync(entries);
 }
 
-describe('writeOrderedCheckpoint', () => {
-  for (const [name, source] of ROOM_FILES) {
-    test(`${name}: the Word file's parts, without the referenced ones, and a manifest`, async () => {
-      const file = openOrderedWordFile(source(), { file: 1 });
-      const word = unzipSync(orderedPackageBytes(file.document, file.base));
-      const store = storeOf([]);
-      const checkpoint = unzipSync(await checkpointOf(file, store));
-      const manifest = manifestOf(await checkpointOf(file));
-      const listed = orderedPackageMedia(file.base);
-      expect(store.reads).toEqual([]);
-      expect(manifest.format).toBe('docx-editor.dev/ordered-checkpoint');
-      expect(manifest.version).toBe(3);
-      expect(manifest.persons).toEqual([]);
-      expect(manifest.takeovers).toEqual([]);
-      expect(manifest.suggestions).toEqual([]);
-      expect(manifest.media.map((media) => media.sha256).sort()).toEqual(
-        listed.map((media) => media.sha256).sort()
-      );
-
-      // Every other part as the Word file has it, in its order, the manifest last
-      const names = Object.keys(word);
-      const referenced = new Set(manifest.media.map((media) => media.part.slice(1)));
-      expect(Object.keys(checkpoint)).toEqual([
-        ...names.filter((entry) => !referenced.has(entry)),
-        MANIFEST,
-      ]);
-      for (const media of manifest.media) {
-        expect(names[media.entry]).toBe(media.part.slice(1));
-      }
-
-      for (const entry of Object.keys(checkpoint)) {
-        if (entry !== MANIFEST) {
-          expect(
-            Buffer.compare(checkpoint[entry] ?? new Uint8Array(), word[entry] ?? new Uint8Array())
-          ).toBe(0);
-        }
-      }
-    });
-  }
-});
-
 describe('a document loaded from a checkpoint', () => {
   for (const [name, source] of ROOM_FILES) {
     test(`${name}: loads with no bytes, and saves as the Word file does`, async () => {
       const file = openOrderedWordFile(source(), { file: 1 });
       const store = storeOf(orderedPackageMedia(file.base).map((media) => media.bytes));
       const word = orderedPackageBytes(file.document, file.base);
-      const fromCheckpoint = openOrderedCheckpoint(await checkpointOf(file), { file: 2 });
+      const checkpoint = await checkpointOf(file);
+      const fromCheckpoint = reopened(checkpoint, file.base, 2);
       const fromWord = openOrderedWordFile(word, { file: 2 });
       const fileMedia = [...fromCheckpoint.document.resources.fileMedia.values()];
       expect(fileMedia.map((media) => media.part)).toEqual(
@@ -273,8 +224,8 @@ describe('a document loaded from a checkpoint', () => {
       expectSameBytes(await streamed(fromCheckpoint, store), expected);
       expect(store.reads).toEqual(fileMedia.map((media) => media.sha256));
 
-      // The next checkpoint is the same from either load
-      expectSameBytes(await checkpointOf(fromCheckpoint), await checkpointOf(fromWord));
+      // Its next close writes the same checkpoint
+      await folded(fromCheckpoint.document, fromCheckpoint.base, 3);
     });
   }
 
@@ -306,15 +257,11 @@ describe('a document loaded from a checkpoint', () => {
       place: at(file.document, 0, 2),
       text: 'xy',
     });
-    const checkpoint = await checkpointOf(file, store);
-    expect(store.reads).toEqual([]);
-    expect(
-      manifestOf(checkpoint)
-        .media.map((media) => media.sha256)
-        .sort()
-    ).toEqual([...store.bytes.keys()].sort());
+    const checkpoint = await checkpointOf(file);
+    const fromCheckpoint = reopened(checkpoint, file.base, 2);
+    const held = new Set([...fromCheckpoint.base.partBytes.values()].map(orderedBlobHash));
+    expect([...store.bytes.keys()].filter((sha256) => held.has(sha256))).toEqual([]);
 
-    const fromCheckpoint = openOrderedCheckpoint(checkpoint, { file: 2 });
     const fromWord = openOrderedWordFile(
       orderedPackageBytes(file.document, file.base, { blobs: store.blobs }),
       { file: 2 }
@@ -327,7 +274,8 @@ describe('a document loaded from a checkpoint', () => {
 
   test('with no bytes, a save refuses missing-blob and a screen leaves the picture out', async () => {
     const checkpoint = await checkpointOf(openOrderedWordFile(EMBEDDED_SOURCE, { file: 1 }));
-    const file = openOrderedCheckpoint(checkpoint, { file: 2 });
+    const wordBase = wordBaseOfFile(EMBEDDED_SOURCE);
+    const file = openOrderedCheckpoint(checkpoint, { file: 2, wordBase });
     expect(reasonOf(() => orderedPackageBytes(file.document, file.base))).toBe('missing-blob');
     const screen = unzipSync(orderedPackageBytes(file.document, file.base, { missing: 'skip' }));
     expect(Object.keys(screen)).not.toContain('word/media/preview.png');
@@ -340,7 +288,8 @@ describe('a document loaded from a checkpoint', () => {
     const file = openOrderedWordFile(docx(p(t('Alpha ') + pictureRun(5)), MATRIX_EXTRAS), {
       file: 1,
     });
-    const { document } = openOrderedCheckpoint(await checkpointOf(file), { file: 2 });
+    const checkpoint = await checkpointOf(file);
+    const { document } = reopened(checkpoint, file.base, 2);
     const room = new OrderedRoom({
       document,
       applyChange: applyOrderedChange,
@@ -378,8 +327,12 @@ describe("a copy of the file's media names its reference", () => {
   async function copied(screenBytes: Uint8Array | undefined) {
     const source = docx(p(t('Alpha ') + pictureRun(5)) + p(t('Plain.')), MATRIX_EXTRAS);
     const word = openOrderedWordFile(source, { file: 1 });
-    const { document: doc, base } = openOrderedCheckpoint(await checkpointOf(word), { file: 2 });
-    const screen = composeOrderedPackage(doc, base, { blobs: () => screenBytes, missing: 'skip' });
+    const checkpoint = await checkpointOf(word);
+    const { document: doc, base } = reopened(checkpoint, word.base, 2);
+    const screen = composeOrderedPackage(doc, base, {
+      blobs: () => screenBytes,
+      missing: 'skip',
+    });
     const line = orderedViewParagraph(doc, BODY, 1);
     if (!line) {
       throw new Error('no line');
@@ -430,88 +383,31 @@ describe("a copy of the file's media names its reference", () => {
 });
 
 describe('a file of another kind is refused by name', () => {
-  const checkpoint = () => checkpointOf(openOrderedWordFile(EMBEDDED_SOURCE, { file: 1 }));
-
-  /** The checkpoint with its manifest replaced. */
-  async function withManifest(
-    change: (manifest: Record<string, unknown>) => unknown
-  ): Promise<Uint8Array> {
-    const entries = unzipSync(await checkpoint());
-    const manifest = JSON.parse(strFromU8(entries[MANIFEST] ?? new Uint8Array())) as Record<
-      string,
-      unknown
-    >;
-    entries[MANIFEST] = strToU8(JSON.stringify(change(manifest)));
-    return zipSync(entries);
-  }
-
-  const open = (bytes: Uint8Array) => () => openOrderedCheckpoint(bytes, { file: 2 });
-
-  test('a checkpoint of another format or version', async () => {
-    expect(reasonOf(open(await withManifest((m) => ({ ...m, format: 'other' }))))).toBe(
-      'checkpoint-format'
-    );
-    for (const version of [1, 2, 4]) {
-      expect(reasonOf(open(await withManifest((m) => ({ ...m, version }))))).toBe(
-        'checkpoint-version'
-      );
-    }
-  });
-
-  test('a manifest that does not read or does not fit the file', async () => {
-    const media = (m: Record<string, unknown>) => m.media as Record<string, unknown>[];
-    const cases: ((m: Record<string, unknown>) => unknown)[] = [
-      () => [1, 2],
-      (m) => ({ ...m, media: 'all' }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, sha256: 'ABC' })) }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, size: 0 })) }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, part: '/word/../x.png' })) }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, part: '/word/document.xml' })) }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, contentType: 'image/gif' })) }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, entry: 0 })) }),
-      (m) => ({ ...m, media: media(m).map((x) => ({ ...x, entry: 10_000 })) }),
-      (m) => ({ ...m, media: [...media(m), ...media(m)] }),
-      ({ persons: _, ...m }) => m,
-      (m) => ({ ...m, persons: 'all' }),
-      (m) => ({ ...m, persons: [{ person: { id: 'ana', name: 'Ana' }, revisions: ['1'] }] }),
-      (m) => ({ ...m, persons: [{ person: { id: 'ana', name: 'Ana', org: '' }, revisions: 1 }] }),
-      (m) => ({ ...m, persons: [{ person: { id: 'ana', name: 'Ana', org: '' }, revisions: [1] }] }),
-      (m) => ({
-        ...m,
-        persons: [
-          { person: { id: 'ana', name: 'Ana', org: '' }, revisions: ['7'] },
-          { person: { id: 'ben', name: 'Ben', org: '' }, revisions: ['7'] },
-        ],
-      }),
-    ];
-    for (const change of cases) {
-      expect(reasonOf(open(await withManifest(change)))).toBe('checkpoint-manifest');
-    }
-
-    const entries = unzipSync(await checkpoint());
-    entries[MANIFEST] = strToU8('{"format":');
-    expect(reasonOf(open(zipSync(entries)))).toBe('checkpoint-manifest');
-  });
-
   test('a Word file is not a checkpoint, and a checkpoint is not a Word file', async () => {
-    const bytes = await checkpoint();
-    expect(reasonOf(open(EMBEDDED_SOURCE))).toBe('not-checkpoint');
+    const wordBase = EMBEDDED_SOURCE;
+    expect(reasonOf(() => openOrderedCheckpoint(EMBEDDED_SOURCE, { file: 2, wordBase }))).toBe(
+      'not-checkpoint'
+    );
+    const bytes = await checkpointOf(openOrderedWordFile(EMBEDDED_SOURCE, { file: 1 }));
     expect(reasonOf(() => openOrderedWordFile(bytes, { file: 2 }))).toBe('checkpoint');
   });
-});
 
-describe("the manifest's name in another case", () => {
-  test('opens as a checkpoint: OPC part names compare without case', async () => {
-    const bytes = await checkpointOf(openOrderedWordFile(EMBEDDED_SOURCE, { file: 1 }));
-    const entries = unzipSync(bytes);
-    entries[MANIFEST.toUpperCase()] = entries[MANIFEST]!;
-    delete entries[MANIFEST];
-    const renamed = zipSync(entries);
-    const expected = openOrderedCheckpoint(bytes, { file: 2 });
-    for (const open of [openOrderedCheckpoint, openOrderedRoomFile]) {
-      const opened = open(renamed, { file: 2 });
-      expect([...opened.base.partBytes.keys()]).toEqual([...expected.base.partBytes.keys()]);
-      expect(opened.document.resources.fileMedia).toEqual(expected.document.resources.fileMedia);
+  /** A Word file with a manifest of `version`, under the manifest's name in `name`'s case. */
+  const versionFive = (version: number, name = MANIFEST): Uint8Array => {
+    const entries = unzipSync(docx(p(t('Cloud.'))));
+    const manifest = { format: 'docx-editor.dev/ordered-checkpoint', version, media: [] };
+    entries[name] = strToU8(JSON.stringify(manifest));
+    return zipSync(entries);
+  };
+
+  test('a room file of version 5 or older, by every open, its manifest named in any case', () => {
+    const opens = [openOrderedCheckpoint, openOrderedWordFile];
+    for (const bytes of [versionFive(5), versionFive(4), versionFive(5, MANIFEST.toUpperCase())]) {
+      for (const open of opens) {
+        expect(reasonOf(() => open(bytes, { file: 2, wordBase: bytes }))).toBe(
+          'checkpoint-version'
+        );
+      }
     }
   });
 });

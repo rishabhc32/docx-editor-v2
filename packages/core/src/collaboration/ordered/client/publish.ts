@@ -10,15 +10,19 @@ import {
   extendedBindings,
 } from '../../../store/package/ooxml-serialize.ts';
 import type { OoxmlNode, OoxmlPart } from '../../../store/package/ooxml-tree.ts';
-import { withRetainedPrompts } from '../../../store/store/content-control-prompt-glossary.ts';
+import {
+  withPromptRelationships,
+  withRetainedPrompts,
+} from '../../../store/store/content-control-prompt-glossary.ts';
 import { withPackageShellOf } from '../../../store/store/tree-package-remote.ts';
-import { composeOrderedPart } from '../compose/compose.ts';
+import { storyPart } from '../compose/compose.ts';
 import type { OrderedRetainedPrompt } from '../compose/context.ts';
 import {
   orderedCommentRoots,
   withOrderedCommentRoots,
   type OrderedCommentRoots,
 } from '../compose/comments.ts';
+import { laterRelationshipsOf } from '../compose/relationship-targets.ts';
 import {
   isAddedStory,
   mediaBytesOf,
@@ -262,8 +266,8 @@ export class OrderedPublisher {
         continue;
       }
 
-      const { part, composed } = composeOrderedPart(this.#doc, name);
-      for (const prompt of composed.prompts) {
+      const { part, prompts } = storyPart(this.#doc, name);
+      for (const prompt of prompts) {
         this.#prompts.set(prompt.name, prompt);
       }
 
@@ -293,7 +297,12 @@ export class OrderedPublisher {
   #finished(composed: OoxmlPackage, keep: boolean, comments: boolean): OoxmlPackage {
     let pkg = composed;
     if (this.#prompts.size > 0) {
-      pkg = withRetainedPrompts(pkg, [...this.#prompts.values()], new Set());
+      pkg = withRetainedPrompts(
+        pkg,
+        [...this.#prompts.values()],
+        new Set(),
+        laterRelationshipsOf(this.#doc)
+      );
     }
 
     this.#plain = pkg;
@@ -316,13 +325,17 @@ export class OrderedPublisher {
       }
     }
 
+    const resourced = withoutDroppedFurniture(
+      this.#doc.resources.added.size === 0
+        ? decided
+        : withOrderedResources(decided, this.#doc, this.#added, this.#media),
+      this.#doc
+    );
+
+    // The glossary's own copy of each relationship a kept prompt names, now that the room's are
+    // written
     const published = withFileMediaBytes(
-      withoutDroppedFurniture(
-        this.#doc.resources.added.size === 0
-          ? decided
-          : withOrderedResources(decided, this.#doc, this.#added, this.#media),
-        this.#doc
-      ),
+      withPromptRelationships(resourced, [...this.#prompts.values()]),
       this.#doc,
       this.#media
     );

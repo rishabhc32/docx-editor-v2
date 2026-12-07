@@ -24,6 +24,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -66,7 +67,8 @@ const roomStyles = (room: ReturnType<typeof localRoom>): string =>
   serializeOoxmlPart(
     composeOrderedPackage(
       room.room.document,
-      openOrderedWordFile(STYLED, { file: 1 }).base
+      openOrderedWordFile(STYLED, { file: 1 }).base,
+      roomMedia(room)
     ).parts.get(STYLES)!
   );
 

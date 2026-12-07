@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A table press joined every pending record of its author in the table into the new suggestion, also in rows the engine's write left as they were. So a person's second row height took the first height's row and cell records over, and the card showed the second height's date. The save leaned every pending height on the table's record, so the first height lost the row record (w:tblPrEx with w:tblPrExChange) that the editor alone keeps.",
+  "after": "A press joins only the suggestion whose cell record is in a row the engine's write changed, as the engine joins it, and then all of that suggestion's records. A height made before the table's record keeps its own row record beside it, as the editor alone writes it; compose orders them by the room's order of the records, not by their dates, which often tie, and a load takes the order from the file's form, so a reopened file writes the same.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. A log replays with the new rule, so a replayed room gives each record to the suggestion the editor alone gives it to; the decisions of every card give the same file as before. Only the saved Word file and the card dates change.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/row-height-table-record.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-row-height-reopen.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/change-settle-columns.test.ts"
+  ],
+  "changeset": "ordered-row-height-earlier-row",
+  "migration": null
+}

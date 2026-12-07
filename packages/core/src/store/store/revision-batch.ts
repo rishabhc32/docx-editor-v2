@@ -1,7 +1,7 @@
 import { retainedNestedRowSites } from './revision-table-preserve-nested.ts';
 import { unboundTableHistories } from './revision-table-unbound-history.ts';
 import { deferredTableGridSites } from './revision-table-grid-history.ts';
-import { planOrdinaryMoves } from './revision-move-ranges.ts';
+import { ordinaryMoveRanges, planOrdinaryMoves } from './revision-move-ranges.ts';
 import {
   tableRevisionContentTarget,
   tableRevisionRemovals,
@@ -23,6 +23,7 @@ import {
   orphanMoveDestinationSites,
 } from './tree-op-revisions.ts';
 import type { RevisionSiteRefusal } from './revision-site-refusal.ts';
+import { contentControlLockRefusal } from './tree-op-content-controls.ts';
 import type { TreeDocOp } from './tree-op-types.ts';
 
 /** A canonical review decision. Keys are valid only in the open document. @public */
@@ -35,12 +36,18 @@ export interface RevisionBatchEntry {
   readonly formattingKind?: string;
 }
 
-/** Why a requested decision remains pending. @public */
+/**
+ * Why a requested decision remains pending. `locked`: a content control's lock keeps the change,
+ * and Word's Accept All and Reject All leave it too.
+ *
+ * @public
+ */
 export type RevisionBatchSkipReason =
   | 'unsupported-revision'
   | 'incomplete-group'
   | 'retained-structure'
-  | 'unknown-revision';
+  | 'unknown-revision'
+  | 'locked';
 
 /**
  * Why an `unsupported-revision` skip happened: a refused site, a formatting change whose earlier
@@ -69,12 +76,77 @@ export interface RevisionBatchResult {
   readonly remaining: number;
 }
 
-/** @internal Pure preflight; callers commit its operations through their normal write guards. */
+/**
+ * Whether one review item's decision is planned with its dependencies (`planRevisionBatch`): a
+ * grouped row or column decision can remove later sites, so does a move, and a format record over
+ * several sites resolves together. Any other item resolves its own sites.
+ */
+export function decidedAsBatch(item: ReviewRevisionItem, part: OoxmlPart): boolean {
+  return (
+    item.revisionKind === 'structural' ||
+    ordinaryMoveRanges(part.root).length > 0 ||
+    (item.revisionKind === 'format' && revisionSiteNodeIdsOf(item).length > 1)
+  );
+}
+
+/**
+ * The groups of sites a content control's lock keeps from a decision (`contentControlLockRefusal`).
+ * Halves are asked first, so a part where a lock keeps few groups costs few walks.
+ */
+function lockHeldGroups(
+  part: OoxmlPart,
+  action: 'accept' | 'reject',
+  groups: readonly (readonly string[])[],
+  scopeRoot?: OoxmlNode
+): Set<number> {
+  const held = new Set<number>();
+  const ask = (indices: readonly number[]): void => {
+    const refusal = contentControlLockRefusal(part, {
+      op: action === 'accept' ? 'acceptAllRevisions' : 'rejectAllRevisions',
+      siteNodeIds: indices.flatMap((index) => groups[index]!),
+      ...(scopeRoot ? { scopeRootId: scopeRoot.id } : {}),
+    });
+    if (refusal === null) {
+      return;
+    }
+
+    if (indices.length === 1) {
+      held.add(indices[0]!);
+      return;
+    }
+
+    const half = Math.ceil(indices.length / 2);
+    ask(indices.slice(0, half));
+    ask(indices.slice(half));
+  };
+  if (groups.length > 0) {
+    ask(groups.map((_, index) => index));
+  }
+
+  return held;
+}
+
+/**
+ * How a decision rewrites a neighbour cell: `width` when it only takes removed cells' width,
+ * `merge` when a removed row also rewrites its vertical merge.
+ */
+type NeighbourKind = 'width' | 'merge';
+
+/** The cell markers whose removal only gives a neighbour width; a `w:cellMerge` rewrites its merge. */
+const WIDTH_MARKERS: ReadonlySet<string> = new Set(['cellIns', 'cellDel']);
+
+/**
+ * @internal Pure preflight; callers commit its operations through their normal write guards.
+ * `skipLocked` leaves the changes a content control's lock keeps, as Word's Accept All and Reject
+ * All do (skip reason `locked`); without it the write guard refuses the whole decision, as Word
+ * refuses a single decision there.
+ */
 export function planRevisionBatch(
   part: OoxmlPart,
   action: 'accept' | 'reject',
   keys?: readonly string[],
-  scopeRoot?: OoxmlNode
+  scopeRoot?: OoxmlNode,
+  options: { readonly skipLocked?: boolean } = {}
 ): { ops: readonly TreeDocOp[]; result: RevisionBatchResult } {
   const root = scopeRoot ?? part.root;
   const scopedPart = root.kind === 'textValue' ? part : { ...part, root };
@@ -200,27 +272,49 @@ export function planRevisionBatch(
   }
   // A neighbour that takes a removed cell's width: the decision rewrites its properties. Its own
   // pending property change stays its own decision, as Word keeps it (the change record keeps
-  // the width from before)
-  const neighbourProperties = new Set<string>();
+  // the width from before), and so does its own pending cell insertion: it takes the width now,
+  // and its own decision later keeps it or gives it on (`spaceReceivers`). So does its own cell
+  // deletion when it only takes width; a removed row that rewrites its merge decides it together
+  const isWidthMarker = (id: string): boolean => {
+    const index = indices.get(id);
+    return index !== undefined && WIDTH_MARKERS.has(sites[index]!.node.localName);
+  };
+  const neighbourProperties = new Map<string, NeighbourKind>();
   for (const [cellId, markers] of tableRevisionNeighbours(part, selectedTableSites, action)) {
     const cell = findNode(part, cellId);
     const markerIndex = indices.get(markers[0]!);
     if (cell?.kind !== 'tableCell' || markerIndex === undefined) continue;
+    const kind = markers.every(isWidthMarker) ? 'width' : 'merge';
     for (const property of cell.children) {
       if (property.localName !== 'tcPr') continue;
       owners.set(property.id, markerIndex);
-      neighbourProperties.add(property.id);
+      neighbourProperties.set(property.id, kind);
     }
   }
-  const visit = (node: OoxmlNode, ancestor?: number, neighbour = false): void => {
+  const isTextChange = (index: number): boolean =>
+    sites[index]!.node.kind === 'revisionInsert' || sites[index]!.node.kind === 'revisionDelete';
+  const neighbourOwn = (index: number, neighbour: NeighbourKind): boolean =>
+    sites[index]!.propertyChange ||
+    sites[index]!.node.localName === 'cellIns' ||
+    (neighbour === 'width' && sites[index]!.node.localName === 'cellDel');
+  const visit = (node: OoxmlNode, ancestor?: number, neighbour?: NeighbourKind): void => {
     const site = indices.get(node.id);
     const owner = owners.get(node.id);
     if (site !== undefined && owner !== undefined) join(owner, site);
     const own = site ?? owner;
-    const apart = neighbour && site !== undefined && sites[site]!.propertyChange;
+
+    // A format record on runs inside a text insertion or deletion is decided apart from it, as
+    // Word decides them: deciding the record keeps or restores the runs' properties, and deciding
+    // the text change keeps or removes the runs with the record on them
+    const apart =
+      (neighbour !== undefined && site !== undefined && neighbourOwn(site, neighbour)) ||
+      (own !== undefined &&
+        sites[own]!.propertyChange &&
+        ancestor !== undefined &&
+        isTextChange(ancestor));
     if (own !== undefined && ancestor !== undefined && !apart) join(ancestor, own);
     const next = own ?? ancestor;
-    const below = neighbour || neighbourProperties.has(node.id);
+    const below = neighbour ?? neighbourProperties.get(node.id);
     if (node.kind !== 'textValue') for (const child of node.children) visit(child, next, below);
   };
   visit(root);
@@ -269,6 +363,20 @@ export function planRevisionBatch(
       reasons.set(find(index), 'unsupported-revision');
       // An item is read-only BECAUSE a site refused it: keep that site's specific reason.
       if (!details.has(find(index))) details.set(find(index), 'read-only');
+    }
+  }
+  if (options.skipLocked) {
+    const open = [...groups].filter(
+      ([id, group]) => !reasons.has(id) && group.some((site) => selectedSites.has(site.node.id))
+    );
+    const held = lockHeldGroups(
+      part,
+      action,
+      open.map(([, group]) => group.map((site) => site.node.id)),
+      scopeRoot
+    );
+    for (const index of held) {
+      reasons.set(open[index]![0], 'locked');
     }
   }
   // Cell removal may remove its row; row removal may remove the containing table.

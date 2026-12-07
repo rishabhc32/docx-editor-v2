@@ -2,7 +2,7 @@
 // paragraph mark holds one in its `w:pPr`, and the body holds the last section's as a block item.
 
 import type { OoxmlElement } from '../../../store/package/ooxml-tree.ts';
-import { zeroSpace, type OrderedNotePropertiesOp } from './types.ts';
+import { zeroSpace, type OrderedNotePropertiesOp, type OrderedPropertyRecord } from './types.ts';
 
 /** Which story a section's reference names. @public */
 export type OrderedFurnitureKind = 'header' | 'footer';
@@ -77,6 +77,14 @@ export interface OrderedSectionRecord {
   readonly keptOnReject?: boolean;
   /** The suggestion a later change of the same section took this record from (policy 2). */
   readonly replaced?: string;
+  /** The suggestions it was taken from before `replaced`, oldest first. */
+  readonly replacedEarlier?: readonly string[];
+  /**
+   * A direct write made over pending records of the section: their suggestions. Word keeps one
+   * record, the section before the first pending change, so a reject of one of them takes this
+   * write away too, as the engine's reject does.
+   */
+  readonly over?: readonly string[];
 }
 
 /**
@@ -89,3 +97,9 @@ export const IMPLICIT_SECTION = 'body-section';
 
 /** The space of the item that holds the body's section when the file wrote none. */
 export const implicitSectionSpace = (file: number): string => zeroSpace(file, IMPLICIT_SECTION);
+
+/**
+ * Whether a paragraph mark's record goes to the new mark that Enter makes before it: a section's
+ * own record stays with the mark that ends the section (rule 11).
+ */
+export const goesToNewMark = (record: OrderedPropertyRecord): boolean => record.target !== 'sectPr';

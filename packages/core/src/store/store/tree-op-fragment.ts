@@ -25,10 +25,12 @@ import { usedParaIds, w14PrefixInScopeAt, withFreshParaIds } from '../package/pa
 import { actorScopedSeed } from '../package/actor-scoped-ids.ts';
 import {
   cloneWithNewIds,
+  contentControlContentOf,
   paragraphPropertiesNodeOf,
   parentOf,
   TEXT_DEPS,
 } from './tree-op-nodes.ts';
+import { isZeroLengthMark } from './content-control-checkbox.ts';
 import {
   indivisibleAt,
   isParagraph,
@@ -40,7 +42,7 @@ import { rejectContentEdit } from './tree-op-validate-controls.ts';
 import { applyTreeOp } from './tree-op-apply.ts';
 import { clearPlaceholder, placeholderControlForInsertion } from './tree-op-content-controls.ts';
 import { promptInsertionOffset } from './content-control-prompt-restore.ts';
-import { withParagraphDiff } from './content-control-value-content.ts';
+import { isCommentAnchorRun, withParagraphDiff } from './content-control-value-content.ts';
 import { keepingPrompt } from './tracked-content-control-value.ts';
 import { insideOwnInsertion } from './tree-op-tracked-properties.ts';
 import { equationsOfAtom, isOmmlDisplay } from '../package/omml-display.ts';
@@ -58,7 +60,6 @@ import { recordSetNamespaceBinding } from '../package/canonical-primitive-captur
 import { invalidRevisionAttribution } from './tree-op-revision-attribution.ts';
 import { nextRevisionId } from './tree-op-revision-ids.ts';
 import {
-  fragmentWriter,
   trackedFragmentBlocks,
   trackedFragmentRefusal,
   withInsertedMark,
@@ -288,8 +289,6 @@ function landOverPrompt(
 ): TreeOpResult {
   const cleared = clearPlaceholder(part, prompt.control.id, options, op.paragraphId);
   if (!cleared) return { ok: false, reason: 'unsupported' };
-  const emptied = withoutEmptyRuns(part, cleared, op.paragraphId, options);
-  const offset = promptInsertionOffset(emptied, op.paragraphId, prompt.offset);
   // At an inline control's prompt the paste lands in the control, as one line: Word turns
   // each pasted mark into a space there
   const line = inlinePromptBlocks(
@@ -299,14 +298,19 @@ function landOverPrompt(
     op.lastMarkCovered === true,
     createNodeIdAllocator(part, 'paste')
   );
+  const after = marksAfterPromptWords(part, cleared, prompt.control.id, op.paragraphId, options);
+  const emptied = withoutEmptyRuns(part, after?.part ?? cleared, op.paragraphId, options);
+  const offset = promptInsertionOffset(emptied, op.paragraphId, prompt.offset);
+  const marks = after?.marks ?? [];
   const result = line
     ? landFragment(
         emptied,
         { ...op, blocks: line, lastMarkCovered: false, offset },
         options,
-        prompt.control.id
+        prompt.control.id,
+        marks
       )
-    : landFragment(emptied, { ...op, offset }, options);
+    : landFragment(emptied, { ...op, offset }, options, undefined, marks);
   const control = findNode(emptied, prompt.control.id);
   if (!result.ok || !control) return result;
   const replaced = { ...result, effect: withParagraphDiff(result.effect, prompt.control, control) };
@@ -315,6 +319,64 @@ function landOverPrompt(
   return op.revision && insideOwnInsertion(part, prompt.control.id, op.revision.author)
     ? replaced
     : keepingPrompt(part, prompt.control, replaced, options);
+}
+
+/**
+ * The emptied prompt without the marks after the place its words were (the empty run
+ * `clearPlaceholder` leaves there: a bookmark's end, a comment's end and reference), and those
+ * marks. They closed around the prompt's words, so the paste takes the words' place inside them
+ * (`landFragment`'s `trailing`), as a value and typed words do (`valueContent`). Null when no
+ * mark follows the words.
+ */
+function marksAfterPromptWords(
+  before: OoxmlPart,
+  cleared: OoxmlPart,
+  controlId: string,
+  paragraphId: string,
+  options?: EditOptions
+): { readonly part: OoxmlPart; readonly marks: readonly OoxmlNode[] } | null {
+  const paragraph = findNode(cleared, paragraphId);
+  const control = findNode(cleared, controlId);
+  if (!paragraph || paragraph.kind !== 'paragraph' || !control) {
+    return null;
+  }
+
+  // The empty run is in the paragraph of a block prompt, or in an inline control's content
+  const index = paragraphOffsetIndex(paragraph);
+  const emptyRun = (node: OoxmlNode) =>
+    node.kind === 'run' && index.lengthOf(node) === 0 && !findNode(before, node.id);
+  for (const holder of [paragraph, contentControlContentOf(control)]) {
+    const at = holder?.children.findIndex(emptyRun) ?? -1;
+    if (!holder || at === -1) continue;
+    const marks: OoxmlNode[] = [];
+    for (const child of holder.children.slice(at + 1)) {
+      if (!isZeroLengthMark(child) && !isCommentAnchorRun(child)) break;
+      marks.push(child);
+    }
+
+    if (marks.length === 0) return null;
+    // The marks follow the empty run, one after another
+    const kept = [
+      ...holder.children.slice(0, at + 1),
+      ...holder.children.slice(at + 1 + marks.length),
+    ];
+    const taken = replaceChildren(cleared, holder.id, kept, options);
+    return taken.ok ? { part: taken.part, marks } : null;
+  }
+
+  return null;
+}
+
+/** `blocks` with `trailing` at the end of the last one's content; null when that is no paragraph. */
+function withTrailing(
+  blocks: readonly OoxmlNode[],
+  trailing: readonly OoxmlNode[]
+): readonly OoxmlNode[] | null {
+  if (trailing.length === 0) return blocks;
+  const last = blocks[blocks.length - 1];
+  if (last?.kind !== 'paragraph') return null;
+  const ended = { ...last, children: [...last.children, ...trailing] } as OoxmlNode;
+  return [...blocks.slice(0, -1), ended];
 }
 
 /**
@@ -344,7 +406,9 @@ function landFragment(
   hostPart: OoxmlPart,
   op: InsertFragmentOp,
   options?: EditOptions,
-  into?: string
+  into?: string,
+  /** Marks that end the paste, after its last paragraph's content and outside its insertion. */
+  trailing: readonly OoxmlNode[] = []
 ): TreeOpResult {
   const host = findNode(hostPart, op.paragraphId);
   if (!host || host.kind !== 'paragraph') return { ok: false, reason: 'unknown-paragraph' };
@@ -376,14 +440,16 @@ function landFragment(
   // Tracked: the whole paste is one insertion, so it takes ONE id from the part as it stands
   // after whatever this transaction already wrote (a replaced selection's struck words).
   const writer = op.revision
-    ? fragmentWriter(hostPart, nextRevisionId(hostPart)(), op.revision, nextId)
+    ? { revisionId: nextRevisionId(hostPart)(), revision: op.revision, nextId }
     : null;
   // Inside a link or a control the paste goes into it, its paragraph marks spaces in a control
   const inside = indivisibleAt(host, op.offset) ? insideContainersAt(host, op.offset) : null;
   const intoContainer = inside !== null && (inside.link || inside.control);
   const shaped = intoContainer ? acrossMarks(cloned, op.lastMarkCovered === true, nextId) : cloned;
-  const blocks = writer ? trackedFragmentBlocks(shaped, writer) : shaped;
-  if (!blocks) return { ok: false, reason: 'fragment-untrackable-content' };
+  const tracked = writer ? trackedFragmentBlocks(shaped, writer) : shaped;
+  if (!tracked) return { ok: false, reason: 'fragment-untrackable-content' };
+  const blocks = withTrailing(tracked, trailing);
+  if (!blocks) return { ok: false, reason: 'unsupported' };
 
   // Prefixes the fragment uses must be bound at the target root before commit validation.
   const part = withRequiredNamespaceBindings(hostPart, blocks);

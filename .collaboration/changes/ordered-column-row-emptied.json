@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A direct column deletion in a table with merged cells struck the cells the engine's op removed but kept a row the op emptied. The saved file held a row with no cells, and a pending property record on that row showed at no paragraph.",
+  "after": "The direct deletion strikes the emptied row with the same settled deletion, as the engine's op removes it and an accepted column deletion already does. Records on the row go with it.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/column-deletion-rows.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-tables.test.ts"
+  ],
+  "changeset": "ordered-column-row-emptied",
+  "migration": null
+}

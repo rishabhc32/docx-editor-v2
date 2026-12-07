@@ -1,0 +1,15 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy allowed a party's row or column deletion over a cell that holds another person's pending change, a party's words or records in a row or a cell another person struck, and a party's table op whose records reach another person's new table or cell. The engine decides a table's, a row's or a cell's insertion or deletion with everything in it, so where no card held both suggestions, the organiser's accept or reject of either card was refused as incomplete-group, in a room and in the editor alone. The organiser's suggestion was not judged by this rule.",
+  "after": "The room refuses such a change as nested once applied, and takes it back, for a party's change and for the organiser's suggestion alike; the organiser's direct edit makes no card and passes. A change that the card holds with the other person's suggestion, such as a paragraph change in their new row, passes, and the one card is decided both ways.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room refuses more party changes and organiser suggestions; a client already takes back every change the room refuses by id. A log replays without the policy, so a room whose log holds such a change still opens. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-table-group.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-formats.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-table-group.test.ts"
+  ],
+  "changeset": "ordered-party-table-group",
+  "migration": null
+}

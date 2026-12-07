@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A table press that joined its author's own pending suggestion made a new suggestion under the press's own date, so a row height pressed again saved its records with a later date than the editor alone writes. A direct height over another person's pending row height named no record it was made over, so a reject of that height kept the direct height, where the editor alone takes it away.",
+  "after": "A press that joins its author's own pending suggestion takes that suggestion's date, as the engine keeps the joined record's w:date. A direct press names a pending row height with no row record as a record it was made over, so a reject of that height takes the direct height away too.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. A log replays with the new rules, so a replayed room gives a joined press the joined date and a direct height the record it was made over; only the saved Word file and decisions on such a row change.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/row-height-table-record.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-row-height-reopen.test.ts"
+  ],
+  "changeset": "ordered-row-height-press-again",
+  "migration": null
+}

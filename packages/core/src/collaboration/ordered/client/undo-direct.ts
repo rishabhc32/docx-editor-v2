@@ -1,6 +1,6 @@
 // The organiser's undo and redo of direct edits (tasks 6.7, 9.12).
 
-import { isHidden } from '../model/document.ts';
+import { isHidden, isPending, itemsAddedBy } from '../model/document.ts';
 import { BLOCK_TOKENS, type OrderedDocument, type OrderedItem } from '../model/types.ts';
 import {
   isOrderedEditChange,
@@ -45,7 +45,11 @@ export function madeBy(doc: OrderedDocument, changeId: string, direct = true): s
   return out;
 }
 
-/** The shown units a change typed into other suggestions: units of its spaces it did not label. */
+/**
+ * The shown units a change typed into other suggestions: units of its spaces it did not label,
+ * and units it added to another suggestion from the engine's template (`doc.added`, a control's
+ * value). A refusal by name when such a suggestion is decided: a decision is final.
+ */
 function typedInside(
   doc: OrderedDocument,
   change: OrderedChange,
@@ -54,12 +58,26 @@ function typedInside(
   if (!isOrderedEditChange(change)) return [];
   const story = doc.stories.get(change.part);
   if (!story) return [];
-  const out: OrderedItem[] = [];
+  const typed = new Set(itemsAddedBy(doc, change.id));
   for (let k = 1; k <= ORDERED_CHANGE_LIMITS.targets; k += 1) {
     const items = story.spaces.get(`i:${change.id}.${k}`);
     if (!items) break;
-    for (const item of items)
-      if (item.by !== null && !own.has(item.by) && !isHidden(doc, item)) out.push(item);
+    for (const item of items) {
+      typed.add(item);
+    }
+  }
+
+  const out: OrderedItem[] = [];
+  for (const item of typed) {
+    if (item.by === null || own.has(item.by) || isHidden(doc, item)) {
+      continue;
+    }
+
+    if (!isPending(doc, item.by)) {
+      throw noInverse('decided');
+    }
+
+    out.push(item);
   }
 
   return out;
@@ -130,9 +148,10 @@ function reverts(ids: readonly string[], status: 'accepted' | 'rejected'): Order
  * (`revert`): typed text goes, deleted text and the pending insertions it struck show again,
  * Enter joins back, a join splits again, a format or a paragraph property goes off, inside
  * another person's pending insertion too (a direct edit lays its own settled record there).
- * Text the organiser typed inside another person's pending insertion belongs to that insertion,
- * so a direct deletion of exactly those units takes it back. The inverse is read from the list
- * as it is now, so another person's suggestion inside the text stays as it is.
+ * Text the organiser typed inside another person's pending insertion, and a control's value set
+ * in a control a pending insertion put in, belong to that insertion, so a direct deletion of
+ * exactly those units takes them back. The inverse is read from the list as it is now, so
+ * another person's suggestion inside the text stays as it is.
  */
 export function inverseOfDirect(
   doc: OrderedDocument,

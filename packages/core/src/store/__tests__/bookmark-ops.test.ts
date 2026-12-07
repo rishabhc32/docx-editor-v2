@@ -249,6 +249,41 @@ describe('typing at bookmark markers', () => {
     expect(listBookmarks(part)[0]).toMatchObject({ start: { offset: 4 }, end: { offset: 8 } });
   });
 
+  // A point bookmark at the start of a link or a control's content, and the caret before it:
+  // the text lands before the container, and the bookmark stays in it.
+  const POINT = '<w:bookmarkStart w:id="2" w:name="pt"/><w:bookmarkEnd w:id="2"/>';
+  const HEAD = '<w:p><w:r><w:t xml:space="preserve">AAA </w:t></w:r>';
+  test('text typed before a link or a control leaves a point bookmark in it', () => {
+    const link = load(
+      `${HEAD}<w:hyperlink w:anchor="x">${POINT}<w:r><w:t>BBB</w:t></w:r></w:hyperlink></w:p>`
+    );
+    expect(shape(apply(link, { op: 'insertText', paragraphId: P, offset: 4, text: 'X' }))).toBe(
+      '|"AAA ""X"<w:hyperlink w:anchor="x">[pt:22]"BBB"</w:hyperlink>|'
+    );
+    const control = load(
+      `${HEAD}<w:sdt><w:sdtPr/><w:sdtContent>${POINT}</w:sdtContent></w:sdt></w:p>`
+    );
+    expect(shape(apply(control, { op: 'insertText', paragraphId: P, offset: 4, text: 'X' }))).toBe(
+      '|"AAA X"<w:sdt><w:sdtPr/><w:sdtContent>[pt:22]</w:sdtContent></w:sdt>|'
+    );
+  });
+
+  test('tracked text typed before a control leaves a point bookmark in it too', () => {
+    const control = load(
+      `${HEAD}<w:sdt><w:sdtPr/><w:sdtContent>${POINT}<w:r><w:t>BBB</w:t></w:r></w:sdtContent></w:sdt></w:p>`
+    );
+    const part = apply(control, {
+      op: 'insertText',
+      paragraphId: P,
+      offset: 4,
+      text: 'X',
+      revision: { author: 'Ada', date: '2026-01-01T00:00:00Z' },
+    });
+    expect(shape(part).replace(/<w:ins [^>]*>/, '<w:ins>')).toBe(
+      '|"AAA "<w:ins>"X"</w:ins><w:sdt><w:sdtPr/><w:sdtContent>[pt:22]"BBB"</w:sdtContent></w:sdt>|'
+    );
+  });
+
   test('tracked typing follows the same rule', () => {
     const part = apply(load(SAMPLE), {
       op: 'insertText',

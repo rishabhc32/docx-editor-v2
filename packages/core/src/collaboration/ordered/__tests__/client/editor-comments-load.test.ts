@@ -14,6 +14,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   settle,
   surface,
@@ -104,7 +105,7 @@ describe("the Word file's comments in a room", () => {
       ).toHaveLength(1);
     }
 
-    const saved = orderedPackageBytes(room.room.document, opened.base);
+    const saved = orderedPackageBytes(room.room.document, opened.base, roomMedia(room));
     const reopened = openOrderedWordFile(saved, { file: 2 }).document;
     const [added, ...more] = [...reopened.comments.values()].slice(11);
     expect(more).toEqual([]);

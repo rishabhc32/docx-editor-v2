@@ -10,13 +10,14 @@ import {
   type OrderedViewChar,
   type OrderedViewParagraph,
 } from '../compose/context.ts';
-import { paragraphOpRefusal } from '../compose/paragraph-ops.ts';
+import { paragraphOpKeeps, paragraphOpRefusal } from '../compose/paragraph-ops.ts';
 import { ownItems, showsBlockPrompt } from '../compose/paragraph.ts';
 import { innermostSegment, isControlSegment, openOfSegment } from '../containers.ts';
-import { createOrderedItem, insertedPending } from '../model/document.ts';
+import { createOrderedItem, insertedPending, isSplitEdge } from '../model/document.ts';
 import { nextSeq, relabel } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import { orderedListOf } from '../model/resources.ts';
+import { goesToNewMark } from '../model/sections.ts';
 import { recordUndo } from '../model/undo-record.ts';
 import {
   isUnit,
@@ -30,16 +31,19 @@ import {
 import { attributeOf, childNamed, isWml, withChildren, withId } from '../ooxml-nodes.ts';
 import {
   breakSite,
-  formatPassesContentLock,
+  commonContainers,
   insertAtSite,
   itemsInside,
-  refuseContentLock,
-  refuseLocked,
-  refuseLockedBlocks,
   siblings,
   withoutSectionBreak,
   type Site,
 } from '../placement.ts';
+import {
+  formatPassesContentLock,
+  refuseContentLock,
+  refuseLocked,
+  refuseLockedPlace,
+} from '../locked-content.ts';
 import {
   currentFace,
   pendingOwn,
@@ -51,10 +55,12 @@ import {
   type Ctx,
 } from './context.ts';
 import { newParagraphIdentity, withParagraphIdentity } from './para-ids.ts';
+import { keepSplitPartsApart } from './split-parts.ts';
 import {
   formatKeeps,
   noteOwnAddition,
   ownFormat,
+  pendingRecordsUnder,
   struckAlready,
   unitsOf,
   withPressFormat,
@@ -79,11 +85,11 @@ function singleLine(open: OrderedItem): boolean {
  * prompt goes for good, its other paragraphs too, with no revision and no glossary block, as
  * Word's Return replaces the selected prompt (Word 16.114, `~$p4-enter-tracked.docx`); once the
  * control is empty it shows a prompt as any control does. An inline control cannot hold a
- * break, and a control that allows one line refuses it by name.
+ * break, and a control that allows one line refuses it by name. `containers` are those Enter
+ * falls in (`promptAround`).
  */
-export function promptBreakSite(ctx: Ctx, p: OrderedViewParagraph, at: OrderedItem): Site {
-  const char = p.chars.find((c) => c.item === at);
-  const segment = innermostSegment(char?.containers ?? '');
+export function promptBreakSite(ctx: Ctx, p: OrderedViewParagraph, containers: string): Site {
+  const segment = innermostSegment(containers);
   if (isControlSegment(segment)) {
     const open = openOfSegment(ctx.story, segment);
     if (open && singleLine(open))
@@ -134,26 +140,24 @@ export function newMarkShell(
 
 /**
  * The mark's records as the new mark takes them: element records lose their section break, and
- * a section's own records stay with the mark that ends it (rule 11). Every node is a copy with
- * the edit's ids: the paragraph it splits keeps its own nodes, and one part must not hold a node
- * id twice.
+ * a section's own records stay with the mark that ends it (`goesToNewMark`). Every node is a copy
+ * with the edit's ids: the paragraph it splits keeps its own nodes, and one part must not hold a
+ * node id twice.
  */
 export function copiedProps(
   ctx: Ctx,
   props: readonly OrderedPropertyRecord[]
 ): OrderedPropertyRecord[] {
-  return props
-    .filter((record) => record.target !== 'sectPr')
-    .map((record) => {
-      if (record.kind !== 'element') return record;
-      const kept = record.element ? withoutSectionBreak(record.element) : null;
-      const element = kept && kept.kind !== 'textValue' ? withNewIds(ctx, kept) : record.element;
-      return {
-        ...record,
-        element,
-        ...(record.fileRecord ? { fileRecord: withNewIds(ctx, record.fileRecord) } : {}),
-      };
-    });
+  return props.filter(goesToNewMark).map((record) => {
+    if (record.kind !== 'element') return record;
+    const kept = record.element ? withoutSectionBreak(record.element) : null;
+    const element = kept && kept.kind !== 'textValue' ? withNewIds(ctx, kept) : record.element;
+    return {
+      ...record,
+      element,
+      ...(record.fileRecord ? { fileRecord: withNewIds(ctx, record.fileRecord) } : {}),
+    };
+  });
 }
 
 /** The mark's format records with their faces copied under the edit's ids. */
@@ -179,9 +183,10 @@ export function splitParagraph(ctx: Ctx, p: OrderedViewParagraph, offset: number
   const prev = offset > 0 ? p.chars[offset - 1] : undefined;
   const next = p.chars[offset];
   const prompt = promptAround(prev, next);
-  const { site, split } = prompt
-    ? { site: promptBreakSite(ctx, p, prompt), split: [] }
-    : breakSite(ctx, p, offset);
+  const { site, split } =
+    prompt !== null
+      ? { site: promptBreakSite(ctx, p, prompt), split: [] }
+      : breakSite(ctx, p, offset);
   for (const open of split)
     if (open.token === 'sdt' && !enterDivides(open))
       throw new OrderedRefusal('single-line-control', 'Enter in a control that holds one line');
@@ -209,16 +214,19 @@ export function splitParagraph(ctx: Ctx, p: OrderedViewParagraph, offset: number
 }
 
 /**
- * The prompt unit Enter falls in, or null. Inside a prompt, prompt units lie on both sides. At a
- * block prompt's edge (the paragraph's start or end) Enter is in the prompt too: Word selects a
- * prompt whole, so Return replaces it wherever the caret was (policy 4). At an inline prompt's
- * edge Enter goes beside the control.
+ * The containers of the prompt Enter falls in, or null. Inside a prompt, prompt units lie on both
+ * sides, and Enter falls in the containers they share: at the edge of a control inside the
+ * prompt, beside it. At a block prompt's edge (the paragraph's start or end) Enter is in the
+ * prompt too: Word selects a prompt whole, so Return replaces it wherever the caret was (policy
+ * 4). At an inline prompt's edge Enter goes beside the control.
  */
 function promptAround(
   prev: OrderedViewChar | undefined,
   next: OrderedViewChar | undefined
-): OrderedItem | null {
-  if (prev?.item.prompt && next?.item.prompt) return prev.item;
+): string | null {
+  if (prev?.item.prompt && next?.item.prompt) {
+    return commonContainers(prev, next);
+  }
 
   // At the paragraph's start or end: the one side there is
   let edge: OrderedViewChar | undefined;
@@ -230,7 +238,7 @@ function promptAround(
 
   if (!edge?.item.prompt) return null;
   const inline = isControlSegment(innermostSegment(edge.containers));
-  return inline ? null : edge.item;
+  return inline ? null : edge.containers;
 }
 
 /**
@@ -329,21 +337,26 @@ function enterDivides(open: OrderedItem): boolean {
 }
 
 /**
- * The close items right before a mark and the open items right after it that the same Enter
- * put there (a split link or control): they go with the mark when its author takes it back.
+ * The close items before a mark and the open items after it, in its two paragraphs, that the
+ * same Enter put there (a split link or control): they go with the mark when its author takes it
+ * back. Words typed at the first part's end go after its close items.
  */
 function splitAround(ctx: Ctx, mark: OrderedItem): OrderedItem[] {
   const out: OrderedItem[] = [];
-  const isSplitEdge = (item: OrderedItem | null, kind: 'open' | 'close'): item is OrderedItem =>
-    item !== null &&
-    item.kind === kind &&
-    item.space !== item.pair &&
-    mark.by !== null &&
-    item.by === mark.by;
-  for (let at = ctx.story.tree.prev(mark); isSplitEdge(at, 'close'); at = ctx.story.tree.prev(at))
-    out.push(at);
-  for (let at = ctx.story.tree.next(mark); isSplitEdge(at, 'open'); at = ctx.story.tree.next(at))
-    out.push(at);
+  const ofEnter = (item: OrderedItem, kind: 'open' | 'close'): boolean =>
+    item.kind === kind && isSplitEdge(item) && mark.by !== null && item.by === mark.by;
+  for (let at = ctx.story.tree.prev(mark); at && at.kind !== 'mark'; at = ctx.story.tree.prev(at)) {
+    if (ofEnter(at, 'close')) {
+      out.push(at);
+    }
+  }
+
+  for (let at = ctx.story.tree.next(mark); at && at.kind !== 'mark'; at = ctx.story.tree.next(at)) {
+    if (ofEnter(at, 'open')) {
+      out.push(at);
+    }
+  }
+
   return out;
 }
 
@@ -357,7 +370,9 @@ export function strikeMark(
   const own = pendingOwn(ctx, mark.by);
   if (own && insertedPending(ctx.doc, mark)) {
     // Taking back one's own Enter leaves a link or control it split as one again
-    for (const item of [mark, ...splitAround(ctx, mark)]) takeBack(ctx, ctx.story, item);
+    const edges = splitAround(ctx, mark);
+    for (const item of [mark, ...edges]) takeBack(ctx, ctx.story, item);
+    keepSplitPartsApart(ctx.doc, edges);
     return into?.id ?? own.id;
   }
 
@@ -411,14 +426,16 @@ export function formatMark(
   write: OrderedFormatWrite,
   into: OrderedSuggestion | null
 ): string | null {
-  if (!formatPassesContentLock(ctx, write.properties)) refuseLockedBlocks(ctx, p.blocks);
+  if (!formatPassesContentLock(ctx, write.properties)) {
+    refuseLockedPlace(ctx, p.blocks);
+  }
   const mark = p.mark;
   if (formatKeeps(ctx, mark, currentFace(ctx, mark, false), write)) return into?.id ?? null;
   const own = pendingOwn(ctx, mark.by);
   const seq = nextSeq(ctx.doc);
   if (own && insertedPending(ctx.doc, mark)) {
     relabel(ctx.doc, ctx.story, mark, {
-      fmts: [...mark.fmts, ownFormat(ctx, own, seq, write)],
+      fmts: [...mark.fmts, ownFormat(ctx, mark, own, seq, write)],
     });
     return into?.id ?? own.id;
   }
@@ -439,8 +456,13 @@ export function formatMark(
   return suggestion.id;
 }
 
-/** The engine refuses the press on the paragraph as it shows now. */
-function checkParagraphOp(ctx: Ctx, mark: OrderedItem, op: OrderedParagraphOp): void {
+/** The engine refuses the press on the paragraph as it shows now (`shown`). */
+function checkParagraphOp(
+  ctx: Ctx,
+  shown: OoxmlElement | null,
+  op: OrderedParagraphOp,
+  mint: () => string
+): void {
   const known = ctx.doc.numbering;
 
   // A list number the file defines, or one a change added that this author may use (D14)
@@ -452,9 +474,6 @@ function checkParagraphOp(ctx: Ctx, mark: OrderedItem, op: OrderedParagraphOp): 
     orderedListOf(ctx.doc, op.numId, ctx.attribution) === null
   )
     throw new OrderedRefusal('not-covered', `a new list definition (${op.numId.slice(0, 32)})`);
-  let scratch = 0;
-  const mint = () => `check#${(scratch += 1)}`;
-  const shown = shownParagraphProperties(ctx, mark);
   const current = shown
     ? withChildren(
         shown,
@@ -467,31 +486,41 @@ function checkParagraphOp(ctx: Ctx, mark: OrderedItem, op: OrderedParagraphOp): 
 
 /**
  * A paragraph property press, as a record on the paragraph's mark. On a paragraph its author
- * proposed, the press is part of that proposal and draws with no record.
+ * proposed, the press is part of that proposal and draws with no record. A press that leaves the
+ * paragraph as it is (`paragraphOpKeeps`) makes no record. Returns the suggestion that holds the
+ * press, if any.
  */
 export function paragraphOp(
   ctx: Ctx,
   p: OrderedViewParagraph,
   op: OrderedParagraphOp,
   into: OrderedSuggestion | null
-): string {
-  refuseLockedBlocks(ctx, p.blocks);
+): string | null {
+  refuseLockedPlace(ctx, p.blocks);
   const mark = p.mark;
-  checkParagraphOp(ctx, mark, op);
+  let scratch = 0;
+  const mint = () => `check#${(scratch += 1)}`;
+  const shown = shownParagraphProperties(ctx, mark);
+  checkParagraphOp(ctx, shown, op, mint);
+  if (paragraphOpKeeps(ctx.story.part, shown, op, mint, ctx.attribution)) {
+    return into?.id ?? null;
+  }
+
+  // A press on its author's own new paragraph is part of their insertion, with no change record,
+  // as a direct one over the pending records it was made over (`over`)
   const own = pendingOwn(ctx, mark.by);
   if (own && insertedPending(ctx.doc, mark)) {
+    const over = pendingRecordsUnder(ctx, mark, 'pPr');
+    const press = {
+      kind: 'paragraphOp',
+      suggestion: own.id,
+      seq: nextSeq(ctx.doc),
+      target: 'pPr',
+      op,
+      untracked: true,
+    } as const;
     relabel(ctx.doc, ctx.story, mark, {
-      props: [
-        ...mark.props,
-        {
-          kind: 'paragraphOp',
-          suggestion: own.id,
-          seq: nextSeq(ctx.doc),
-          target: 'pPr',
-          op,
-          untracked: true,
-        },
-      ],
+      props: [...mark.props, over.length > 0 ? { ...press, over } : press],
     });
     return own.id;
   }

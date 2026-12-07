@@ -20,6 +20,7 @@ import {
   listXml,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -88,9 +89,12 @@ describe('formatting a locked control in an ordered room', () => {
       // Saved and reopened, the file holds the bold chip with its lock
       const base = readOoxmlPackage(file);
       if (!base.ok) throw new Error('no base');
-      const reopened = openOrderedWordFile(orderedPackageBytes(room.room.document, base.package), {
-        file: 1,
-      });
+      const reopened = openOrderedWordFile(
+        orderedPackageBytes(room.room.document, base.package, roomMedia(room)),
+        {
+          file: 1,
+        }
+      );
       expect(storiesOf(reopened.document)).toEqual(storiesOf(room.room.document));
     });
   }

@@ -27,7 +27,7 @@ import {
 import {
   alone,
   converged,
-  roomFile,
+  exportedRoom,
   storyAsRead,
 } from '../../../core/src/collaboration/ordered/__tests__/client/links-harness.ts';
 import { docx, p, t } from '../../../core/src/collaboration/ordered/__tests__/word-fixtures.ts';
@@ -103,7 +103,7 @@ async function inRoomAndAlone(
   const editorAlone = await alone(file, 'Olive', 'edit', (editor) => {
     for (const step of steps) step(editor);
   });
-  return { people: [olive, oscar], saved: roomFile(room.room.document, file), editorAlone };
+  return { people: [olive, oscar], saved: exportedRoom(room, file), editorAlone };
 }
 
 describe('custom nodes in an ordered room', () => {
@@ -160,7 +160,7 @@ describe('custom nodes in an ordered room', () => {
     await settle(20);
     converged(room, [olive, oscar]);
     for (const person of [olive, oscar]) expect(chips(person.editor)).toEqual([]);
-    expect(storedNode(roomFile(room.room.document, FILE), 'cx1')).toBeNull();
+    expect(storedNode(exportedRoom(room, FILE), 'cx1')).toBeNull();
   });
 
   test('two people who mint the same node id at once: the second is refused by name', async () => {

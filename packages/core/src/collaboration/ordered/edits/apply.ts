@@ -10,7 +10,8 @@ import { itemAt, suggestionOrNull } from '../model/document.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import type { OrderedFormatWrite, OrderedParagraphOp } from '../model/types.ts';
 import { withUndoRecord, type OrderedUndoRecorded } from '../model/undo-record.ts';
-import { refuseLockedBlocks, siblings } from '../placement.ts';
+import { siblings } from '../placement.ts';
+import { controlEnteredAt, refuseLockedPlace } from '../locked-content.ts';
 import { breakPiece, type OrderedBreak, type OrderedBreakClear } from './breaks.ts';
 import {
   contextOf,
@@ -42,7 +43,12 @@ import {
 import { insertComment } from './comments.ts';
 import { copyText, moveText } from './move.ts';
 import { insertNote, typeInNewNote } from './notes.ts';
-import { resolveOrderedPlace, type OrderedPlace, type OrderedResolvedPlace } from './places.ts';
+import {
+  resolveOrderedPlace,
+  shownItemAt,
+  type OrderedPlace,
+  type OrderedResolvedPlace,
+} from './places.ts';
 import { retractSuggestion } from './retract.ts';
 import {
   columnOp,
@@ -61,7 +67,13 @@ import { deleteText, formatText, insertText } from './text.ts';
  * @public
  */
 export type OrderedEdit =
-  | { readonly kind: 'insert'; readonly at: OrderedPlace; readonly text: string }
+  /** Typed text; `inside` names the inline control a caret on its edge types into. */
+  | {
+      readonly kind: 'insert';
+      readonly at: OrderedPlace;
+      readonly text: string;
+      readonly inside?: OrderedPlace;
+    }
   /** A tab or a break: one object at `at`; a line break may clear floating objects. */
   | {
       readonly kind: 'insertBreak';
@@ -276,8 +288,9 @@ function deleteOverRange(
     const { p, start, end } = step;
     const joins = joinsNext(ctx, step);
     if (ctx.direct) {
+      // In one paragraph the editor takes a whole locked control with the text
       if (end > start) {
-        directDelete(ctx, p, start, end);
+        directDelete(ctx, p, start, end, { wholeControls: walk.steps.length === 1 });
       }
 
       if (joins) {
@@ -292,7 +305,7 @@ function deleteOverRange(
     }
 
     if (joins && !markInPrompt(ctx, p, step.next)) {
-      refuseLockedBlocks(ctx, p.blocks);
+      refuseLockedPlace(ctx, p.blocks);
       id = strikeMark(ctx, p.mark, suggestionOrNull(ctx.doc, id)) ?? id;
     }
   }
@@ -338,7 +351,7 @@ function formatOverRange(
 /** Settle the suggestion at once when the edit is direct (an edit with no direct form). */
 function settledIfDirect(ctx: Ctx, suggestion: string | null): string | null {
   if (ctx.direct) {
-    settle(ctx.doc, suggestion);
+    settle(ctx, suggestion);
   }
 
   return suggestion;
@@ -379,18 +392,23 @@ function run(ctx: Ctx, edit: OrderedEdit): (string | null)[] {
     case 'insert': {
       const text = checkText(edit.text);
       const at = resolve(ctx, edit.at);
+      const named =
+        edit.inside === undefined
+          ? controlEnteredAt(ctx, at.paragraph, at.offset)
+          : shownItemAt(ctx.doc, ctx.story, edit.inside, 'open', ['sdt']);
+      const inside = named === undefined ? {} : { inside: named };
       if (ctx.direct) {
-        directInsert(ctx, at.paragraph, at.offset, text);
+        directInsert(ctx, at.paragraph, at.offset, text, inside);
         return [];
       }
 
-      return [insertText(ctx, at.paragraph, at.offset, text)];
+      return [insertText(ctx, at.paragraph, at.offset, text, inside)];
     }
     case 'insertBreak': {
       const piece = breakPiece(ctx, edit.break, edit.clear);
       const at = resolve(ctx, edit.at);
       if (ctx.direct) {
-        directInsert(ctx, at.paragraph, at.offset, '', [piece]);
+        directInsert(ctx, at.paragraph, at.offset, '', { pieces: [piece] });
         return [];
       }
 
@@ -553,9 +571,12 @@ function run(ctx: Ctx, edit: OrderedEdit): (string | null)[] {
       const text = edit.text ?? '';
       if (text.length > 0) checkText(text);
       const at = resolve(ctx, edit.at);
-      const sid = insertNote(ctx, at.paragraph, at.offset, edit.note);
-      if (text.length > 0) typeInNewNote(ctx, sid, edit.note, text);
-      return [settledIfDirect(ctx, sid)];
+      const made = insertNote(ctx, at.paragraph, at.offset, edit.note);
+      if (text.length > 0) {
+        typeInNewNote(ctx, made, edit.note, text);
+      }
+
+      return [settledIfDirect(ctx, made.suggestion)];
     }
     case 'retract':
       retractSuggestion(ctx.doc, edit.suggestion, ctx.attribution);

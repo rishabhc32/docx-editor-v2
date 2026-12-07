@@ -14,9 +14,11 @@ import {
   mergedProperties,
 } from '../../../store/store/direct-properties.ts';
 import { mergedPropertyChildren, RUN_VOCABULARY } from '../../../store/store/tree-op-properties.ts';
+import { cloneWithNewIds } from '../../../store/store/tree-op-nodes.ts';
 import { build } from '../../../store/store/tree-op-tracked.ts';
 import {
   CT_TCPR_SEQUENCE,
+  CT_TBLPR_SEQUENCE,
   CT_TRPR_SEQUENCE,
 } from '../../../store/store/tree-op-table-properties.ts';
 import {
@@ -24,8 +26,10 @@ import {
   type PropertyChangeContainer,
 } from '../../../store/store/tree-op-tracked-properties.ts';
 import { isPending, statusOf } from '../model/document.ts';
-import { REVISION_ROLE } from '../model/revision-ids.ts';
+import { fileMark, REVISION_ROLE } from '../model/revision-ids.ts';
+import { takenFrom } from '../model/takeovers.ts';
 import type {
+  OrderedDocument,
   OrderedElementRecord,
   OrderedFormatRecord,
   OrderedFormatWrite,
@@ -35,21 +39,39 @@ import type {
   OrderedPropertyTarget,
   OrderedStyleWrite,
 } from '../model/types.ts';
-import { attributeOf, isWml, withAttributes, withChildren, wmlAttribute } from '../ooxml-nodes.ts';
-import { isChangeRecord, type ComposeContext, type DrawnTakeover } from './context.ts';
+import {
+  attributeOf,
+  childNamed,
+  isWml,
+  withAttributes,
+  withChildren,
+  wmlAttribute,
+} from '../ooxml-nodes.ts';
+import {
+  holdsTakeovers,
+  isChangeRecord,
+  type ComposeContext,
+  type DrawnTakeover,
+} from './context.ts';
 import { withoutRemoved, withParagraphOp } from './paragraph-ops.ts';
 
 type AnyRecord = OrderedFormatRecord | OrderedPropertyRecord;
 
-const bySeq = (a: AnyRecord, b: AnyRecord) => a.seq - b.seq;
+export const bySeq = (a: AnyRecord, b: AnyRecord) => a.seq - b.seq;
 
-/** The accepted records and the pending ones drawn, each in the order they were made. */
+/**
+ * The accepted records (with those a decision wrote, `settled`) and the pending ones drawn, each
+ * in the order they were made.
+ */
 export function acceptedAndPending<T extends AnyRecord>(
   ctx: ComposeContext,
   records: readonly T[]
 ): { accepted: T[]; pending: T[] } {
   const accepted = records
-    .filter((r) => statusOf(ctx.doc, r.suggestion) === 'accepted')
+    .filter(
+      (r) =>
+        ('settled' in r && r.settled === true) || statusOf(ctx.doc, r.suggestion) === 'accepted'
+    )
     .sort(bySeq);
   const pending =
     ctx.options.pending === 'reject'
@@ -109,8 +131,10 @@ export function withStyleWrite(
 }
 
 /**
- * Note a drawn record in `taken` when it is a takeover (policy 2): a pending record taken from a
- * suggestion still pending, with the properties before it and with it.
+ * Note a drawn record in `taken` when it is a takeover (policy 2): a pending record taken from
+ * another suggestion, with the properties before it and with it. Its change record holds it
+ * beside its suggestion's own record after that other suggestion's decision too: the record stays
+ * apart, though it takes over nothing then.
  */
 export function noteTakeover(
   ctx: ComposeContext,
@@ -120,40 +144,59 @@ export function noteTakeover(
   after: readonly OoxmlNode[]
 ): void {
   const { suggestion, replaced } = record;
-  if (replaced === undefined || !isPending(ctx.doc, suggestion) || !isPending(ctx.doc, replaced)) {
+  if (replaced === undefined || !isPending(ctx.doc, suggestion)) {
     return;
   }
 
   const kept = (c: OoxmlNode) => !isChangeRecord(c);
-  taken.push({ replaced, before: before.filter(kept), after: after.filter(kept) });
+  const earlier = takenFrom(record).slice(0, -1);
+  taken.push({ replaced, earlier, before: before.filter(kept), after: after.filter(kept) });
 }
 
 /**
  * The file's own change record, when it is the one record drawn: pending, alone, with nothing
- * accepted under it. Written back as the file had it (a record's copy can hold what the
- * engine's writer leaves out, such as a cell's old `w:cellDel`).
+ * accepted under it, and giving the whole properties. Written back as the file had it (a
+ * record's copy can hold what the engine's writer leaves out, such as a cell's old `w:cellDel`),
+ * with its suggestion's attribution (`fileMark`). A record that sets only some children
+ * (`merge`) shows the container's own others, and load made those the nodes of the file's
+ * record: it takes a record of copies, as a room's record does.
  */
 export function fileRecordAlone(
+  doc: OrderedDocument,
   accepted: readonly AnyRecord[],
   pending: readonly AnyRecord[]
 ): OoxmlElement | undefined {
   const [only, ...more] = pending;
-  if (!only || more.length > 0 || accepted.length > 0) return undefined;
-  return 'fileRecord' in only ? only.fileRecord : undefined;
+  if (
+    !only ||
+    more.length > 0 ||
+    accepted.length > 0 ||
+    ('merge' in only && only.merge !== undefined)
+  ) {
+    return undefined;
+  }
+
+  return 'fileRecord' in only && only.fileRecord !== undefined
+    ? fileMark(doc, only.fileRecord, only.suggestion)
+    : undefined;
 }
 
 /**
- * Accepted records made before the first pending one, and those made after it. The engine
- * keeps one change record holding the properties before the first pending change; a direct
- * change made later shows on top of it.
+ * A property's records in the order changes made them, around the first pending one: the decided
+ * ones made before it, which Word's one change record holds as the original, and from it on the
+ * pending and decided ones together, so the latest write shows on top, as Word shows it.
  */
-export function aroundPending<T extends AnyRecord>(
-  accepted: readonly T[],
-  pending: readonly AnyRecord[]
+export function fromFirstPending<T extends AnyRecord>(
+  decided: readonly T[],
+  pending: readonly T[]
 ): [T[], T[]] {
   const first = pending[0]?.seq;
-  if (first === undefined) return [[...accepted], []];
-  return [accepted.filter((r) => r.seq < first), accepted.filter((r) => r.seq > first)];
+  if (first === undefined) {
+    return [[...decided], []];
+  }
+
+  const later = decided.filter((r) => r.seq > first);
+  return [decided.filter((r) => r.seq < first), [...pending, ...later].sort(bySeq)];
 }
 
 /** A format on its author's own pending words, shown with no change record. */
@@ -170,23 +213,72 @@ function holderOf(records: readonly AnyRecord[], suggestion: string): string | u
     ?.suggestion;
 }
 
+/** The pending records' suggestions a record with no change record of its own was made over. */
+const overOf = (record: AnyRecord): readonly string[] =>
+  'over' in record ? (record.over ?? []) : [];
+
+/**
+ * Whether a direct record (or a column's lent record) was made over a pending record whose holder
+ * (`holderOf`) passes `test`: Word keeps one record, the properties before the first pending
+ * change, so that record's decision decides the direct change too.
+ */
+export function madeOverWhere(
+  record: AnyRecord,
+  records: readonly AnyRecord[],
+  test: (holder: string) => boolean
+): boolean {
+  return overOf(record).some((suggestion) => {
+    const holder = holderOf(records, suggestion);
+    return holder !== undefined && test(holder);
+  });
+}
+
 /**
  * Whether a direct record was made over a pending record whose holder is now rejected (or drawn
- * so): Word keeps one record, the properties before the first pending change, so the reject
- * takes the direct change away too. `keeps` names a rejected suggestion whose reject keeps them.
+ * so): the reject takes the direct change away too. `keeps` names a rejected suggestion whose
+ * reject keeps them.
  */
-function madeOverRejected(
+export const madeOverRejected = (
   ctx: ComposeContext,
   record: AnyRecord,
   records: readonly AnyRecord[],
   keeps: (suggestion: string) => boolean = () => false
-): boolean {
-  const over = 'over' in record ? (record.over ?? []) : [];
-  return over.some((suggestion) => {
-    const holder = holderOf(records, suggestion);
-    return holder !== undefined && ctx.rejectedOrDrawnSo(holder) && !keeps(holder);
-  });
+): boolean =>
+  madeOverWhere(record, records, (holder) => ctx.rejectedOrDrawnSo(holder) && !keeps(holder));
+
+/**
+ * The records drawn from the first pending one, when one of them was made over a pending record
+ * with no change record of its own (`over`): Word's change record does not say them, so the
+ * drawing keeps them all with it (`keepTakeovers`).
+ */
+export const madeOverDrawn = <T extends AnyRecord>(
+  drawn: readonly T[]
+): readonly T[] | undefined =>
+  drawn.some((record) => overOf(record).length > 0) ? drawn : undefined;
+
+/**
+ * The format records a run draws, in their order: accepted and pending ones, less those a reject
+ * took away. A record that no longer shows splits no run.
+ */
+export function drawnFormats(
+  ctx: ComposeContext,
+  fmts: readonly OrderedFormatRecord[]
+): readonly OrderedFormatRecord[] {
+  if (fmts.length === 0) {
+    return fmts;
+  }
+
+  const { accepted, pending } = acceptedAndPending(ctx, fmts);
+  const decided = new Set([...accepted, ...pending]);
+  return fmts.filter((record) => decided.has(record) && formatShows(ctx, record, fmts));
 }
+
+/** Whether an accepted or pending format record of a run shows: no reject took it away. */
+const formatShows = (
+  ctx: ComposeContext,
+  record: OrderedFormatRecord,
+  fmts: readonly OrderedFormatRecord[]
+): boolean => !madeOverRejected(ctx, record, fmts);
 
 /** The decided records drawn: the accepted ones, less those a reject took away. */
 const shownAccepted = <T extends AnyRecord>(
@@ -203,28 +295,33 @@ export function faceAfter(
 ): OoxmlElement | null {
   if (fmts.length === 0) return base;
   const shown = acceptedAndPending(ctx, fmts);
-  const accepted = shownAccepted(ctx, shown.accepted, fmts);
+  const showing = (record: OrderedFormatRecord) => formatShows(ctx, record, fmts);
+  const accepted = shown.accepted.filter(showing);
 
-  // A format on its author's own pending words is part of their insertion: no change record
-  const inserted = shown.pending.filter(isUntracked);
-  const pending = shown.pending.filter((record) => !isUntracked(record));
-  const [earlier, later] = aroundPending([...accepted, ...inserted].sort(bySeq), pending);
+  // A format on its author's own pending words is part of their insertion: no change record. As a
+  // direct one, it goes with the reject of a format it was made over
+  const inserted = shown.pending.filter((record) => isUntracked(record) && showing(record));
+  const pending = shown.pending.filter((record) => !isUntracked(record) && showing(record));
+  const [earlier, drawn] = fromFirstPending([...accepted, ...inserted].sort(bySeq), pending);
   let children: readonly OoxmlNode[] = (base?.children ?? []).filter((c) => !isWml(c, 'rPrChange'));
   for (const record of earlier) children = applyFormat(record, children, ctx.mint);
   const old = children;
   const taken: DrawnTakeover[] = [];
-  for (const record of pending) {
+  for (const record of drawn) {
     const before = children;
     children = applyFormat(record, children, ctx.mint);
     noteTakeover(ctx, taken, record, before, children);
   }
 
-  // A decided change made after a pending one shows on top, and the record keeps the original
-  for (const record of later) children = applyFormat(record, children, ctx.mint);
   const latest = pending[pending.length - 1];
-  const own = fileRecordAlone(shown.accepted, pending);
-  if (own) children = [...children, own];
-  else if (latest) {
+  const own = fileRecordAlone(ctx.doc, shown.accepted, pending);
+  const madeOver = madeOverDrawn(drawn);
+  if (own) {
+    // Each piece of a run draws the file's one record: a piece whose record holds takeovers draws
+    // a copy, so they stay that piece's
+    const held = holdsTakeovers(taken, madeOver);
+    children = [...children, held ? cloneWithNewIds(own, ctx.mint) : own];
+  } else if (latest) {
     // One record: the original, under the latest author (the engine's rule)
     children = ctx.withRecordAttributes(
       withPropertyChangeRecord({
@@ -240,9 +337,9 @@ export function faceAfter(
       latest.suggestion,
       REVISION_ROLE.format
     );
-    ctx.keepTakeovers(children, taken);
   }
 
+  ctx.keepTakeovers(children, taken, madeOver);
   if (children.length === 0 && !base) return null;
   return withChildren(base ?? build(ctx.mint(), 'runProperties', 'rPr', [], []), children);
 }
@@ -253,7 +350,10 @@ function applyProperties(
   children: readonly OoxmlNode[],
   keep: (c: OoxmlNode) => boolean
 ): readonly OoxmlNode[] {
-  if (record.merge !== undefined) return withMergedChildren(record, record.merge, children);
+  if (record.merge !== undefined) {
+    return withMergedChildren(record.target, record.element, record.merge, children);
+  }
+
   const given = (record.element?.children ?? []).filter(
     (c) => !keep(c) && !(c.kind !== 'textValue' && c.localName.endsWith('Change'))
   );
@@ -263,8 +363,10 @@ function applyProperties(
 /** The key of a properties child a merge record names: its namespace URI and local name. */
 export const propertyKey = (node: OoxmlElement): string => `${node.namespaceUri} ${node.localName}`;
 
-/** The schema's order of a row's or a cell's properties children. */
+/** The schema's order of a table's, a row's or a cell's properties children. */
 const SEQUENCES: Partial<Record<OrderedPropertyTarget, readonly string[]>> = {
+  tblPr: CT_TBLPR_SEQUENCE,
+  tblPrEx: CT_TBLPR_SEQUENCE,
   trPr: CT_TRPR_SEQUENCE,
   tcPr: CT_TCPR_SEQUENCE,
 };
@@ -288,21 +390,27 @@ function inSequence(
   return out;
 }
 
-/** A merge record's children over the ones before it, in the schema's order. */
+/**
+ * The children of `element` that `merge` names over the ones before them, in the schema's order.
+ */
 function withMergedChildren(
-  record: OrderedElementRecord,
+  target: OrderedPropertyTarget,
+  element: OoxmlElement | null,
   merge: readonly string[],
   children: readonly OoxmlNode[]
 ): readonly OoxmlNode[] {
   const keys = new Set(merge);
   const kept = children.filter((c) => c.kind === 'textValue' || !keys.has(propertyKey(c)));
-  const given = (record.element?.children ?? []).filter(
+  const given = (element?.children ?? []).filter(
     (c) => c.kind !== 'textValue' && keys.has(propertyKey(c))
   );
-  const sequence = SEQUENCES[record.target];
-  if (sequence) return inSequence(kept, given, sequence);
+  const sequence = SEQUENCES[target];
+  if (sequence) {
+    return inSequence(kept, given, sequence);
+  }
+
   const merged = [...kept, ...given];
-  return record.target === 'sdtPr' ? orderedContentControlProperties(merged) : merged;
+  return target === 'sdtPr' ? orderedContentControlProperties(merged) : merged;
 }
 
 /** A paragraph mark's `w:pPr` under its property records (its run properties drawn apart). */
@@ -315,28 +423,42 @@ export function paragraphPropertiesAfter(
     (p): p is OrderedElementRecord | OrderedParagraphOpRecord => p.target === 'pPr'
   );
   if (records.length === 0) return base;
-  const { accepted, pending } = acceptedAndPending(ctx, records);
+  const shown = acceptedAndPending(ctx, records);
   let current: OoxmlElement | null = base
     ? withChildren(
         base,
         base.children.filter((c) => !isWml(c, 'pPrChange'))
       )
     : null;
-  const [earlier, later] = aroundPending(shownAccepted(ctx, accepted, records), pending);
+
+  // A press on its author's own new paragraph is part of their insertion: no change record. As a
+  // direct one, it goes with the reject of a record it was made over
+  const inserted = shown.pending.filter(
+    (record) => record.untracked === true && !madeOverRejected(ctx, record, records)
+  );
+  const pending = shown.pending.filter((record) => record.untracked !== true);
+  const decided = shownAccepted(ctx, shown.accepted, records);
+  const [earlier, drawn] = fromFirstPending([...decided, ...inserted].sort(bySeq), pending);
   for (const record of earlier) current = withDecidedMarkRecord(ctx, current, record, keptByMark);
-  const own = fileRecordAlone(accepted, pending);
+  const own = fileRecordAlone(ctx.doc, [...shown.accepted, ...inserted], pending);
   const taken: DrawnTakeover[] = [];
-  for (const record of pending) {
+
+  // A decided change made after the first pending one keeps the pending record
+  const keepRecord = (c: OoxmlNode) => keptByMark(c) || isWml(c, 'pPrChange');
+  for (const record of drawn) {
     const before = current?.children ?? [];
-    if (record.kind === 'paragraphOp') current = withPendingParagraphOp(ctx, current, record);
-    else current = withPendingMarkRecord(ctx, current, record, own);
+    if (!pending.includes(record)) {
+      current = withDecidedMarkRecord(ctx, current, record, keepRecord);
+    } else if (record.kind === 'paragraphOp') {
+      current = withPendingParagraphOp(ctx, current, record);
+    } else {
+      current = withPendingMarkRecord(ctx, current, record, own);
+    }
+
     noteTakeover(ctx, taken, record, before, current?.children ?? []);
   }
 
-  // A decided change made after a pending one shows on top; the pending record stays
-  const keepRecord = (c: OoxmlNode) => keptByMark(c) || isWml(c, 'pPrChange');
-  for (const record of later) current = withDecidedMarkRecord(ctx, current, record, keepRecord);
-  ctx.keepTakeovers(current?.children ?? [], taken);
+  ctx.keepTakeovers(current?.children ?? [], taken, madeOverDrawn(drawn));
   return current && current.children.length === 0 && !base ? null : current;
 }
 
@@ -435,38 +557,48 @@ const recordKey = (node: OoxmlElement): string =>
   ].join('\u0000');
 
 /**
- * A paragraph's `w:pPr` without its file's own numbering records whose suggestions are decided
- * (`load/properties.ts`): a decision either way removes the record from `w:numPr` and keeps the
- * list, as the engine's and Word's do. A copy in a change record stays, as the engine leaves it.
+ * A paragraph's `w:pPr` with its file's own numbering records (`load/properties.ts`) as their
+ * suggestions stand: a decision either way removes the record from `w:numPr` and keeps the list,
+ * as the engine's and Word's do; a pending one takes its suggestion's attribution (`fileMark`).
+ * A copy in a change record stays, as the engine leaves it.
  */
-export function withoutDecidedNumbering(
+export function withNumberingRecords(
   ctx: ComposeContext,
   mark: OrderedItem,
   pPr: OoxmlElement | null
 ): OoxmlElement | null {
-  const decided = new Set(
+  const suggestions = new Map(
     mark.props.flatMap((p) =>
-      p.kind === 'element' &&
-      p.target === 'numPr' &&
-      p.fileRecord !== undefined &&
-      (ctx.options.pending === 'reject' || statusOf(ctx.doc, p.suggestion) !== 'pending')
-        ? [recordKey(p.fileRecord)]
+      p.kind === 'element' && p.target === 'numPr' && p.fileRecord !== undefined
+        ? [[recordKey(p.fileRecord), p.suggestion] as const]
         : []
     )
   );
   const numPr = pPr?.children.find((c) => isWml(c, 'numPr'));
-  if (!pPr || decided.size === 0 || !numPr || numPr.kind === 'textValue') return pPr;
-  const kept = numPr.children.filter(
-    (c) =>
-      c.kind === 'textValue' ||
-      !(isWml(c, 'ins') || isWml(c, 'numberingChange')) ||
-      !decided.has(recordKey(c))
-  );
-  if (kept.length === numPr.children.length) return pPr;
-  const drawn = withChildren(numPr, kept);
+  if (!pPr || suggestions.size === 0 || !numPr || numPr.kind === 'textValue') {
+    return pPr;
+  }
+
+  const drawn = numPr.children.flatMap((c) => {
+    if (c.kind === 'textValue' || !(isWml(c, 'ins') || isWml(c, 'numberingChange'))) {
+      return [c];
+    }
+
+    const suggestion = suggestions.get(recordKey(c));
+    if (suggestion === undefined) {
+      return [c];
+    }
+
+    const decided = ctx.options.pending === 'reject' || statusOf(ctx.doc, suggestion) !== 'pending';
+    return decided ? [] : [fileMark(ctx.doc, c, suggestion)];
+  });
+  if (drawn.length === numPr.children.length && drawn.every((c, k) => c === numPr.children[k])) {
+    return pPr;
+  }
+
   return withChildren(
     pPr,
-    pPr.children.map((c) => (c === numPr ? drawn : c))
+    pPr.children.map((c) => (c === numPr ? withChildren(numPr, drawn) : c))
   );
 }
 
@@ -561,6 +693,16 @@ function withLentWidth(
 }
 
 /**
+ * The original of a pending grid record a column's grid was lent over, as the engine split it
+ * (`lentGrid`): the lent record keeps it, as only it says where the column went. Undefined for a
+ * grid lent over none.
+ */
+function lentGridOriginal(record: OrderedElementRecord): readonly OoxmlNode[] | undefined {
+  const history = record.element ? childNamed(record.element, 'tblGridChange') : undefined;
+  return history ? childNamed(history, 'tblGrid')?.children : undefined;
+}
+
+/**
  * An open item's properties children (`w:tblPr`, `w:tblGrid`, `w:trPr`, `w:tcPr`) under their
  * records.
  */
@@ -638,30 +780,84 @@ function containerAfter(ctx: ComposeContext, open: OrderedItem, child: OoxmlNode
   const kept = records.filter(
     (record) => ctx.rejectedOrDrawnSo(record.suggestion) && loneGrid(record.suggestion)
   );
+
+  // A column's lent width or grid (untracked) over a record now rejected stays: it was lent from
+  // that record's original too, as the engine lends it
+  const lent = (record: OrderedElementRecord) =>
+    record.untracked === true && (target === 'tcPr' || target === 'tblGrid');
+  const lentOverRejected = (record: OrderedElementRecord) =>
+    lent(record) && madeOverRejected(ctx, record, records, loneGrid);
   const decided = shown.accepted.filter(
-    (record) => !madeOverRejected(ctx, record, records, loneGrid)
+    (record) => lentOverRejected(record) || !madeOverRejected(ctx, record, records, loneGrid)
   );
-  const [earlier, later] = aroundPending([...decided, ...kept].sort(bySeq), pending);
-  const under = [...earlier, ...unrecorded].sort(bySeq);
+
+  // Over a rejected record, a grid shows that original as the engine split it, and a width lends
+  // what it lent from what showed then (the records drawn, those it was lent over and what was
+  // made over them) from what shows now
+  const draw = (record: OrderedElementRecord, current: readonly OoxmlNode[]) => {
+    const given = applyProperties(record, current, keepNone);
+    if (!lentOverRejected(record)) {
+      return given;
+    }
+
+    if (target === 'tblGrid') {
+      return lentGridOriginal(record) ?? given;
+    }
+
+    const over = new Set(record.over);
+    const keeps = (suggestion: string) => over.has(suggestion) || loneGrid(suggestion);
+    const showed = new Set([
+      ...shown.accepted.filter((r) => !madeOverRejected(ctx, r, records, keeps)),
+      ...shown.pending,
+      ...kept,
+      ...records.filter((r) => over.has(r.suggestion)),
+    ]);
+    let lentFrom: readonly OoxmlNode[] = child.children;
+    for (const r of [...showed].filter((r) => r.seq < record.seq).sort(bySeq)) {
+      lentFrom = applyProperties(r, lentFrom, keepNone);
+    }
+
+    return withLentWidth(current, lentFrom, given);
+  };
+
+  // A grid a decision wrote (`settled`) is the table's own, under every pending record: one that
+  // holds the grid unchanged (a row height's anchor) holds the joined grid too
+  const ownGrid = (record: OrderedElementRecord) => target === 'tblGrid' && record.settled === true;
+  const [earlier, drawn] = fromFirstPending(
+    [...decided, ...kept].filter((record) => !ownGrid(record)).sort(bySeq),
+    pending
+  );
+  const under = [...earlier, ...unrecorded, ...decided.filter(ownGrid)].sort(bySeq);
   let inner: readonly OoxmlNode[] = child.children;
-  for (const record of under) inner = applyProperties(record, inner, keepNone);
-  let old = inner;
+  for (const record of under) {
+    inner = draw(record, inner);
+  }
+
+  const loaded = inner;
+  let old = loaded;
   const taken: DrawnTakeover[] = [];
-  for (const record of [...pending, ...later]) {
+  for (const record of drawn) {
     const before = inner;
-    inner = applyProperties(record, inner, keepNone);
+    inner = draw(record, inner);
     noteTakeover(ctx, taken, record, before, inner);
 
     // A width lent after it is lent from the record's original too, as the engine lends it;
-    // so is a grid a column changed after it (a row height's grid record, Word's form)
-    if (record.untracked === true && target === 'tcPr') old = withLentWidth(old, before, inner);
-    if (record.untracked === true && target === 'tblGrid')
-      old = applyProperties(record, old, keepNone);
+    // so is a grid a column changed after it (a row height's grid record, Word's form), as the
+    // engine split it
+    if (lent(record) && target === 'tcPr') {
+      old = withLentWidth(old, before, inner);
+    }
+
+    if (lent(record) && target === 'tblGrid') {
+      old = lentGridOriginal(record) ?? applyProperties(record, old, keepNone);
+    }
   }
 
   // The record names the author of the latest change it records
   const latest = pending.filter((p) => p.untracked !== true).at(-1);
-  const own = fileRecordAlone(under, pending);
+  // The file's record holds the original as the load read it: a change of it made later (a width
+  // lent, a grid a column changed) takes a record of copies
+  const own = old === loaded ? fileRecordAlone(ctx.doc, under, pending) : undefined;
   const container = CONTAINERS[target];
   if (own) inner = [...inner, own];
   else if (latest && container !== null) {

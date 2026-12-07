@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "When a row height gave a table its change record again after a decision, the saved file held that record with no grid record, and each pending height also took a row record (w:tblPrEx with w:tblPrExChange) under the same w:id. A room that opened the file read the table's record and dropped the row records, so its next save differed from the first.",
+  "after": "The save writes the grid record beside the table's unchanged record, and every pending height on a row with no w:trPr leans on it, as Word and the editor alone write it. The file opens with the same records and cards and saves to the same file.",
+  "reason": "Only the Word file a save writes changes. Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning, and a log replays as before. A file an earlier build saved opens as before: its heights lean on the table's record with the same cards, and its next save is the new form.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/row-height-table-record.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-row-height-reopen.test.ts"
+  ],
+  "changeset": "ordered-row-height-table-record",
+  "migration": null
+}

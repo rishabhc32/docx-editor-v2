@@ -27,6 +27,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -88,9 +89,7 @@ const checked = (room: Room, people: readonly Person[]) => {
 };
 
 function saved(room: Room): OoxmlPackage {
-  const bytes = orderedPackageBytes(room.room.document, packageOf(FILE), {
-    blobs: (hash) => room.blob(hash),
-  });
+  const bytes = orderedPackageBytes(room.room.document, packageOf(FILE), roomMedia(room));
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');
   return pkg.package;
@@ -187,9 +186,7 @@ describe('a list with a picture bullet pasted in an ordered room', () => {
     expect(bulletImage(surface(ana).session.currentPackage())).toEqual(RED_PNG);
     expect(bulletImage(saved(room))).toEqual(RED_PNG);
     expect(agrees(room, alone(flavours, false, 1), false)).toBe('agrees');
-    checkSaveAndLoad(room.room.document, 'picture bullet', packageOf(FILE), {
-      blobs: (hash) => room.blob(hash),
-    });
+    checkSaveAndLoad(room.room.document, 'picture bullet', packageOf(FILE), roomMedia(room));
 
     expect(olive.handle.session.undo()).toBe(true);
     await settle(16);
@@ -217,9 +214,7 @@ describe('a list with a picture bullet pasted in an ordered room', () => {
     expect(serializeOoxmlPart(file.parts.get(BODY)!)).toMatch(/<w:ins [^>]*w:author="Ana"/);
     expect(bulletImage(file)).toEqual(RED_PNG);
     expect(agrees(room, alone(flavours, true, 1), true)).toBe('agrees');
-    checkSaveAndLoad(room.room.document, 'picture bullet', packageOf(FILE), {
-      blobs: (hash) => room.blob(hash),
-    });
+    checkSaveAndLoad(room.room.document, 'picture bullet', packageOf(FILE), roomMedia(room));
 
     const [card] = cards(olive);
     if (card === undefined) throw new Error('no card');

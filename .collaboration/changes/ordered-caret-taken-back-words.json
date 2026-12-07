@@ -1,0 +1,10 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy read a caret at a place in another person's words that their author took back as inside that person's pending insertion, and refused a party's typing there as nested.",
+  "after": "A caret at a place in words their author took back is judged by the shown words around it, where the engine types the new run: beside the other person's suggestion it is allowed, and between two of their shown words it is still refused.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room allows a change it refused; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": ["packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts"],
+  "changeset": "room-caret-in-taken-back-words",
+  "migration": null
+}

@@ -28,7 +28,7 @@ import { singlePartPackage, withPart, type OoxmlPackage } from '../package/ooxml
 import { validatePackageInvariants } from '../package/package-edit.ts';
 import { settingsPartOf } from '../package/note-properties.ts';
 import type { RetainedPrompt } from '../package/ooxml-edit.ts';
-import { placeholderBlocksIn, withRetainedPrompts } from './content-control-prompt-glossary.ts';
+import { promptBlocksIn, withRetainedPrompts } from './content-control-prompt-glossary.ts';
 import { documentProtectionRefusal, lifecycleProtectionRefusal } from './forms-protection.ts';
 import { isCommentPackageEdit } from './comment-package-edit.ts';
 import { isPackageEditRefusal } from './package-edit-refusal.ts';
@@ -615,7 +615,7 @@ export class TreeDocumentStore {
       const retained: RetainedPrompt[] = [];
       const editOptions = {
         deferValidation: true,
-        placeholderBlocks: (docPart: string) => placeholderBlocksIn(working, docPart),
+        placeholderBlocks: (docPart: string) => promptBlocksIn(working, target, docPart),
         retainPrompt: (prompt: RetainedPrompt) => retained.push(prompt),
         ...(this.contentLockPolicy ? { contentLockPolicy: this.contentLockPolicy } : {}),
         ...(revisionIds ? { revisionIds } : {}),

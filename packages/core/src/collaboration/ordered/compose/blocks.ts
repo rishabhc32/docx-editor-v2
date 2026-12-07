@@ -8,10 +8,15 @@ import { insertedPending, isLabelled } from '../model/document.ts';
 import { isDroppedMark, isFilledPrompt } from '../model/prompt-marks.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import { REVISION_ROLE } from '../model/revision-ids.ts';
-import { BLOCK_TOKENS, type OrderedDocument, type OrderedItem } from '../model/types.ts';
+import {
+  BLOCK_TOKENS,
+  type OrderedDocument,
+  type OrderedItem,
+  type OrderedPropertyRecord,
+} from '../model/types.ts';
 import { isWml, withChildren } from '../ooxml-nodes.ts';
 import type { ComposeContext, OrderedViewParagraph } from './context.ts';
-import { controlContent } from './inline.ts';
+import { controlContent, mergeSigns, noSigns, noteValueRecord, type ValueSigns } from './inline.ts';
 import { isNotesStory, noteKeyOf, notesWithHiddenReferences } from './note-references.ts';
 import {
   composeParagraph,
@@ -20,12 +25,15 @@ import {
   type DrawnParagraph,
 } from './paragraph.ts';
 import { containerPropertiesAfter } from './properties.ts';
+import { RegionWalk } from './region.ts';
 import { pendingHeightOf, withRowHeightAnchors } from './row-heights.ts';
 import { resetUnrecordedCells } from './row-cells.ts';
 import { bodySectionNode, isSectionItem } from './sections.ts';
 import { hidePrompt } from './prompts.ts';
 import {
+  decisionOn,
   isRow,
+  joinedBy,
   removedCellStub,
   removedColumnCell,
   withoutRemovedCells,
@@ -42,12 +50,16 @@ interface Builder {
   drawn: boolean;
   /** A decision on a suggestion took a unit in it away (`ComposeContext.decidedAway`). */
   decided: boolean;
+  /** What its units tell its value record, when it is a block control. */
+  readonly signs: ValueSigns;
   /** A table's cells a column decision removed (`table-columns.ts`). */
   removed?: RemovedCell[];
+  /** The decision this drawing makes on the table, a row or a cell (`decisionOn`). */
+  tableDecided?: string;
   /** A row's drawn cells and their open items (`row-cells.ts`). */
   cells?: Map<OoxmlNode, OrderedItem>;
-  /** A table's rows that show a pending height with no row record, to its suggestion. */
-  heights?: Map<string, string>;
+  /** A table's rows that show a pending height with no row record, to its record. */
+  heights?: Map<string, OrderedPropertyRecord>;
 }
 
 export const isBlockToken = (item: OrderedItem): boolean =>
@@ -93,6 +105,26 @@ export function showsPastJoin(ctx: ComposeContext, item: OrderedItem): boolean {
   return !ctx.gone(item);
 }
 
+/**
+ * Whether a mark is the last of its note: a note that shows keeps a paragraph, as the engine keeps
+ * a story's last one, so its last mark draws when a decision took it away (a struck note whose
+ * other reference stays) and what shows before it joins that paragraph, as the other marks' accept
+ * joins it. The walk stops at the next mark, so it passes each item once.
+ */
+function endsNote(ctx: ComposeContext, mark: OrderedItem): boolean {
+  for (let next = ctx.story.tree.next(mark); next; next = ctx.story.tree.next(next)) {
+    if (next.kind === 'close' && next.token === 'note') {
+      return true;
+    }
+
+    if (next.kind === 'mark' || !ctx.gone(next)) {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 /** Draw the whole story: its blocks and its view paragraphs. */
 export function composeBlocks(ctx: ComposeContext): {
   children: OoxmlNode[];
@@ -104,7 +136,8 @@ export function composeBlocks(ctx: ComposeContext): {
   const top = (): Builder => stack[stack.length - 1] ?? root;
 
   // Notes whose references show nowhere go with them
-  const orphans = isNotesStory(ctx.story) ? notesWithHiddenReferences(ctx.doc) : null;
+  const notes = isNotesStory(ctx.story);
+  const orphans = notes ? notesWithHiddenReferences(ctx.doc) : null;
   let buffer: OrderedItem[] = [];
   let skip: string | null = null;
 
@@ -112,6 +145,12 @@ export function composeBlocks(ctx: ComposeContext): {
   // content draws in their place, each item showing as its own labels say
   const unwrapped = new Set<string>();
   let deferred: OoxmlNode[] = [];
+
+  // A region draws only the top-level blocks it needs (`compose/region.ts`): whether the open
+  // top-level block, and the sections waiting for the next paragraph, hold it
+  const region = ctx.options.region ? new RegionWalk(ctx.options.region) : null;
+  let blockOwn = false;
+  let deferredOwn = false;
   for (const item of ctx.story.tree.items()) {
     if (skip !== null) {
       if (item.kind === 'close' && item.pair === skip) skip = null;
@@ -128,8 +167,24 @@ export function composeBlocks(ctx: ComposeContext): {
       if (isLeftOut(ctx, item, () => orphans)) {
         skip = item.pair ?? null;
         for (const b of stack) b.touched = true;
+
+        // A row or a cell this drawing's decision takes away is a decision on its table
+        const takenAway = (item.token === 'tr' || item.token === 'tc') && ctx.decidedAway(item);
+        const decided = takenAway ? decisionOn(ctx, item) : undefined;
+        if (decided !== undefined) {
+          top().tableDecided ??= decided;
+        }
+
         removedCell(ctx, item, stack);
         continue;
+      }
+
+      if (region && stack.length === 1) {
+        blockOwn = region.holds(buffer) || region.holdsBlock(ctx.story, item);
+        if (buffer.length === 0 && item.pair !== undefined && !region.draws(blockOwn)) {
+          skip = item.pair;
+          continue;
+        }
       }
 
       if (item.prompt) hideBlockPrompt(ctx, item);
@@ -142,12 +197,24 @@ export function composeBlocks(ctx: ComposeContext): {
       const builder = stack.pop();
       if (!builder?.open)
         throw new OrderedRefusal('malformed-story', 'a close item without its open item');
+      const written = root.children.length;
       closeBlock(ctx, builder, builder.open, top());
+      if (region && stack.length === 1 && root.children.length > written) {
+        region.wrote(blockOwn);
+      }
+
       continue;
     }
 
     if (item.kind === 'zero' && item.block) {
       if (ctx.gone(item)) continue;
+      if (region && stack.length === 1) {
+        if (!region.holds([item])) {
+          continue;
+        }
+
+        deferredOwn ||= buffer.length > 0;
+      }
 
       // A body section under its records
       const node = isSectionItem(item) ? bodySectionNode(ctx, item) : item.node;
@@ -157,7 +224,7 @@ export function composeBlocks(ctx: ComposeContext): {
       continue;
     }
 
-    if (item.kind === 'mark' && ctx.gone(item)) {
+    if (item.kind === 'mark' && ctx.gone(item) && !(notes && endsNote(ctx, item))) {
       if (ctx.decidedAway(item)) for (const b of stack) b.decided = true;
       top().touched = true;
 
@@ -169,13 +236,23 @@ export function composeBlocks(ctx: ComposeContext): {
     }
 
     if (item.kind === 'mark') {
-      const blocks = stack.flatMap((b) => (b.open ? [b.open] : []));
-      const drawn = composeParagraph(ctx, buffer, item, blocks);
-      top().children.push(drawn.node, ...deferred);
-      for (const b of stack) noteParagraph(b, drawn);
-      paragraphs.push(drawn.view);
+      const atTop = stack.length === 1 ? region : null;
+      const own = atTop !== null && (deferredOwn || atTop.holds(buffer) || atTop.holds([item]));
+      if (atTop === null || atTop.draws(own)) {
+        const blocks = stack.flatMap((b) => (b.open ? [b.open] : []));
+        const drawn = composeParagraph(ctx, buffer, item, blocks);
+        top().children.push(drawn.node, ...deferred);
+        for (const b of stack) {
+          noteParagraph(b, drawn);
+        }
+
+        paragraphs.push(drawn.view);
+        atTop?.wrote(own);
+      }
+
       buffer = [];
       deferred = [];
+      deferredOwn = false;
       continue;
     }
 
@@ -199,6 +276,7 @@ function newBuilder(open: OrderedItem | null): Builder {
     hadUnits: false,
     drawn: false,
     decided: false,
+    signs: noSigns(),
   };
 }
 
@@ -216,21 +294,37 @@ function closeBlock(ctx: ComposeContext, builder: Builder, open: OrderedItem, in
   if (open.token === 'tc') (into.cells ??= new Map()).set(element, open);
   const height = open.token === 'tr' ? pendingHeightOf(ctx, open) : undefined;
   if (height !== undefined) (into.heights ??= new Map()).set(element.id, height);
-  if (open.token === 'tbl') element = withRowHeightAnchors(ctx, element, builder.heights);
-  into.children.push(
-    builder.removed && element.kind !== 'textValue'
-      ? withoutRemovedCells(ctx, element, builder.removed)
-      : element
-  );
+  const decided = builder.tableDecided ?? decisionOn(ctx, open);
+  if (decided !== undefined && (open.token === 'tr' || open.token === 'tc')) {
+    into.tableDecided ??= decided;
+  }
+
+  // A decision on the table, a row or a cell fits the grid to the cells, as the engine's does
+  if (builder.removed && element.kind !== 'textValue') {
+    element = withoutRemovedCells(ctx, element, builder.removed, decided);
+  } else if (open.token === 'tbl' && element.kind !== 'textValue') {
+    element = joinedBy(ctx, element, decided);
+  }
+
+  // A height's anchor reads the cells the table keeps: a removed cell holds no record of it
+  if (open.token === 'tbl') {
+    element = withRowHeightAnchors(ctx, element, open, builder.heights);
+  }
+
+  into.children.push(element);
   if (builder.touched) into.touched = true;
 }
 
-/** What a paragraph drawn in a block tells it: touched, held units, drew units, decided. */
+/**
+ * What a paragraph drawn in a block tells it: touched, held units, drew units, decided, and what
+ * its units tell a control's value record (`ValueSigns`).
+ */
 function noteParagraph(builder: Builder, drawn: DrawnParagraph): void {
-  if (drawn.touched) builder.touched = true;
-  if (drawn.hadUnits) builder.hadUnits = true;
-  if (drawn.drawn) builder.drawn = true;
-  if (drawn.decided) builder.decided = true;
+  builder.touched ||= drawn.touched;
+  builder.hadUnits ||= drawn.hadUnits;
+  builder.drawn ||= drawn.drawn;
+  builder.decided ||= drawn.decided;
+  mergeSigns(builder.signs, drawn.signs);
 }
 
 /** A cell a column decision removed: drawn for its table to remove by the engine's rule. */
@@ -263,18 +357,27 @@ function blockElement(ctx: ComposeContext, builder: Builder): OoxmlNode {
     // A decision that takes a paragraph of an empty control away empties it too, as the engine's
     const removed = ctx.promptRemoved.has(open.space);
     const prompts = removed ? builder.decided : !ctx.unprompted.has(open.space);
-    if ((builder.hadUnits || builder.decided) && !builder.drawn && prompts) {
+    const emptied = (builder.hadUnits || builder.decided) && !builder.drawn && prompts;
+    if (emptied) {
       ctx.emptied.push(shell.id);
       if (builder.decided) ctx.decisionEmptied.add(shell.id);
     }
 
     // Enter removes a prompt for good, with no glossary block, unless a suggestion had filled it
     // before and its words went for good: the engine kept it in the glossary then
-    const retain = !removed || isFilledPrompt(ctx.doc, open.space);
+    const retain =
+      (!removed || isFilledPrompt(ctx.doc, open.space)) && !ctx.ownFilled.has(open.space);
     if (ctx.unprompted.has(open.space)) props = hidePrompt(ctx, props, original, { retain });
     else if (ctx.filledPrompts.has(open.space))
       props = hidePrompt(ctx, props, original, { hide: false });
-    return withChildren(shell, [...props, controlContent(ctx, original, builder.children)]);
+    const control = withChildren(shell, [
+      ...props,
+      controlContent(ctx, original, builder.children),
+    ]);
+
+    // Its value record follows what it shows, as an inline control's (`closeBox`)
+    noteValueRecord(ctx, open, control, builder.signs, emptied);
+    return control;
   }
 
   return withChildren(shell, [...props, ...builder.children]);

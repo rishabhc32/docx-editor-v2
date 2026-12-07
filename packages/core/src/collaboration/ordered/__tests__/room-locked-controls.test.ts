@@ -114,6 +114,8 @@ const CASES: readonly Case[] = [
     kind: 'delete',
     layouts: ['inline'],
     who: BOTH,
+    // The organiser's takes a content-locked control whole, as the editor alone does
+    when: (lock, _layout, who) => content(lock) && (who === 'party' || removal(lock)),
     make: (doc, who) => ({ kind: 'delete', ...edit(who), from: at(doc, 0, 6), to: at(doc, 0, 11) }),
   },
   {
@@ -601,7 +603,8 @@ const NO_REACH: Readonly<Record<string, string>> = {
   watermark: "a document setting: no control's content",
   setting: "a document setting: no control's content",
   attribution: "a suggestion's author: no words change",
-  decide: 'a decision, allowed in the room (the editor alone refuses one inside a content lock)',
+  decide:
+    'a card a lock keeps is left, as Word leaves it (`client/editor-decide-all-locked.test.ts`)',
   retract: 'a take-back of your own suggestion: it gives words back, adds none',
   revert: "the organiser's undo of a direct edit",
   comment: 'a comment adds no words (the host makes discussions on any text)',

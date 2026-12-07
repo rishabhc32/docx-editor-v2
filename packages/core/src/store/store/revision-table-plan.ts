@@ -20,6 +20,54 @@ export function revisionAttribute(node: OoxmlElement, name: string): string | un
   )?.value;
 }
 
+function wmlChild(node: OoxmlElement | undefined, name: string): OoxmlElement | undefined {
+  for (const child of node?.children ?? []) {
+    if (
+      child.kind !== 'textValue' &&
+      child.namespaceUri === WML_NAMESPACE_URI &&
+      child.localName === name
+    ) {
+      return child;
+    }
+  }
+  return undefined;
+}
+
+/** A positive `w:val` of the child `name`, else `fallback`. */
+function gridCount(properties: OoxmlElement | undefined, name: string, fallback: number): number {
+  const node = wmlChild(properties, name);
+  const value = node ? Number(revisionAttribute(node, 'val')) : Number.NaN;
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** A cell in a vertical merge: the grid columns it covers, and whether it continues the merge. */
+export interface VerticalMergeCell {
+  readonly columns: string;
+  readonly continues: boolean;
+}
+
+/**
+ * The cells of a row with a `w:vMerge`, each with the grid columns it covers (`from:to`, after
+ * the row's `w:gridBefore`, over its `w:gridSpan`).
+ */
+export function verticalMergeCells(row: OoxmlElement): Map<OoxmlElement, VerticalMergeCell> {
+  const merges = new Map<OoxmlElement, VerticalMergeCell>();
+  let at = gridCount(wmlChild(row, 'trPr'), 'gridBefore', 0);
+  for (const cell of tableChildren(row, 'tableCell')) {
+    const properties = wmlChild(cell, 'tcPr');
+    const end = at + gridCount(properties, 'gridSpan', 1);
+    const merge = wmlChild(properties, 'vMerge');
+    if (merge) {
+      merges.set(cell, {
+        columns: `${at}:${end}`,
+        continues: revisionAttribute(merge, 'val') !== 'restart',
+      });
+    }
+    at = end;
+  }
+  return merges;
+}
+
 /** Row markers and cell markers describe distinct structural decisions. */
 export function tableRevisionTarget(part: OoxmlPart, site: RevisionSite): OoxmlElement | null {
   if (!site.parent) return null;
@@ -142,26 +190,27 @@ export function tableRevisionNeighbours(
     if (node.kind === 'textValue' || removed.has(node.id)) return;
     if (node.kind === 'table') {
       let precedingRemovals: readonly string[] = [];
+      // The columns the last kept row merges: a continuation under one keeps its merge
+      let above = new Set<string>();
       for (const row of tableChildren(node, 'tableRow')) {
         const sources = removed.get(row.id);
         if (sources) {
           precedingRemovals = [...precedingRemovals, ...sources];
           continue;
         }
-        if (precedingRemovals.length)
-          for (const cell of tableChildren(row, 'tableCell')) {
-            const properties = cell.children.find(
-              (n) => n.kind !== 'textValue' && n.localName === 'tcPr'
-            );
-            if (
-              properties &&
-              properties.kind !== 'textValue' &&
-              properties.children.some(
-                (n) => n.kind !== 'textValue' && ['vMerge', 'cellMerge'].includes(n.localName)
-              )
-            )
-              neighbours.set(cell.id, precedingRemovals);
+        const merges = verticalMergeCells(row);
+        // A removal rewrites a continuation with no merge above it and a tracked merge
+        // (`rebuildRevisionTable`); a merge's start stays as it is
+        for (const cell of precedingRemovals.length ? tableChildren(row, 'tableCell') : []) {
+          const merge = merges.get(cell);
+          if (
+            (merge?.continues && !above.has(merge.columns)) ||
+            wmlChild(wmlChild(cell, 'tcPr'), 'cellMerge')
+          ) {
+            neighbours.set(cell.id, precedingRemovals);
           }
+        }
+        above = new Set([...merges.values()].map((merge) => merge.columns));
         precedingRemovals = [];
       }
     }
@@ -187,33 +236,23 @@ export function tableRevisionNeighbours(
 /** A merge chain shares its head/continuation decisions even across different authors. */
 export function tableMergeDependencies(part: OoxmlPart): readonly (readonly string[])[] {
   const groups: string[][] = [];
-  const direct = (node: OoxmlElement, name: string): OoxmlElement | undefined => {
-    for (const child of node.children)
-      if (
-        child.kind !== 'textValue' &&
-        child.namespaceUri === WML_NAMESPACE_URI &&
-        child.localName === name
-      )
-        return child;
-    return undefined;
-  };
   const visit = (node: OoxmlNode): void => {
     if (node.kind === 'textValue') return;
     if (node.kind === 'table') {
       let above = new Map<string, { ids: string[]; active: boolean }>();
       for (const row of tableChildren(node, 'tableRow')) {
         const current = new Map<string, { ids: string[]; active: boolean }>();
-        const pr = direct(row, 'trPr');
-        let at = Number(pr && revisionAttribute(direct(pr, 'gridBefore') ?? pr, 'val')) || 0;
+        const pr = wmlChild(row, 'trPr');
+        let at = Number(pr && revisionAttribute(wmlChild(pr, 'gridBefore') ?? pr, 'val')) || 0;
         for (const cell of tableChildren(row, 'tableCell')) {
-          const pr = direct(cell, 'tcPr');
-          const span = Number(pr && revisionAttribute(direct(pr, 'gridSpan') ?? pr, 'val')) || 1;
+          const pr = wmlChild(cell, 'tcPr');
+          const span = Number(pr && revisionAttribute(wmlChild(pr, 'gridSpan') ?? pr, 'val')) || 1;
           const key = `${at}:${at + span}`;
           at += span;
           if (!pr) continue;
-          const merge = direct(pr, 'cellMerge');
-          const live = direct(pr, 'vMerge');
-          const history = direct(pr, 'tcPrChange');
+          const merge = wmlChild(pr, 'cellMerge');
+          const live = wmlChild(pr, 'vMerge');
+          const history = wmlChild(pr, 'tcPrChange');
           const own = [...(merge ? [merge.id] : []), ...(history ? [history.id] : [])];
           const continuation = merge
             ? ['vMerge', 'vMergeOrig'].some((name) => revisionAttribute(merge, name) === 'cont')

@@ -9,7 +9,7 @@ import { createBrowserAutomationHost } from '../../../../editor/automation-host.
 import { writeOoxmlPackage, type OoxmlPackage } from '../../../../store/package/ooxml-package.ts';
 import { docx, MATRIX_ITEMS, p, packageOf, R, t, W, WML_CT } from '../word-fixtures.ts';
 import { closeAll, join, localRoom, ORGANISER, PARTY, type Editor } from './editor-harness.ts';
-import { act, alone, converged, roomFile, storyAsRead } from './links-harness.ts';
+import { act, alone, converged, exportedRoom, storyAsRead } from './links-harness.ts';
 import { reviewTestModule } from './review-module.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 
@@ -95,7 +95,7 @@ for (const where of ['header', 'footer'] as const)
     expect(await act(olive, replaceIn(where))).toMatchObject({ ok: true });
     converged(room, [olive, ana]);
     const editorAlone = await alone(FILE, 'Olive', 'edit', replaceIn(where), review);
-    const saved = roomFile(room.room.document, FILE);
+    const saved = exportedRoom(room, FILE);
     expect(partAsRead(saved, where)).toContain('Crate text');
     expect(partAsRead(saved, where)).toBe(partAsRead(editorAlone, where));
   });
@@ -114,5 +114,5 @@ test("a party is refused in a header's text box, as in the rest of the header", 
   expect(ana.refusals).toMatchObject([{ code: 'ordered-refused', reason: 'furniture' }]);
   ana.refusals.length = 0;
   converged(room, [olive, ana]);
-  expect(partAsRead(roomFile(room.room.document, FILE), 'header')).toContain('Box text');
+  expect(partAsRead(exportedRoom(room, FILE), 'header')).toContain('Box text');
 });

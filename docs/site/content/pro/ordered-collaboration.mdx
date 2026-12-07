@@ -26,8 +26,8 @@ sequenceDiagram
   participant A as Participant editor
   participant S as Room server
   participant B as Other editors
-  A->>S: hello (room, Word file, code version)
-  S-->>A: welcome (Word file location, changes after the last saved order)
+  A->>S: hello (room, file number, code version)
+  S-->>A: welcome (file location, changes after the last saved order)
   A->>A: Apply the local edit
   A->>S: changes
   S->>S: Validate, check the policy, apply, and log
@@ -42,17 +42,19 @@ sequenceDiagram
 
 A suggestion is a label on items in the document. A decision changes only the status of a suggestion, so a set of decisions gives the same document in every order.
 
+A format change reaches the runs and the paragraph marks that its range covers, as in Word. An equation has no run, so a format change leaves it as it is. A format change whose range holds only equations is accepted and makes no suggestion.
+
 The ordered room has its own change format and message protocol, each at version 1. It does not use Yjs or the [Yjs collaboration format](/docs/2.x/pro/collaboration-versions). An ordered room cannot open a Yjs room, and a Yjs room cannot open an ordered room. To move a document between them, export it to DOCX and open the file in a new room.
 
 ## Before you begin
 
 - Install `@docx-editor.dev/core` and `@docx-editor.dev/pro`. The Pro package provides the review and collaboration modules for the editor.
 - Run the same `@docx-editor.dev/core` version on every client and on the room server. A copy applies changes the same way only on the same code.
-- Provide a WebSocket server and storage for the room's Word file, its change log, and its media.
+- Provide a WebSocket server and storage for the room's file, its base, its change log, and its media.
 
 ## Connect an editor to a room
 
-Call `createOrderedCollaboration` with a transport, the room's name, and the code version. It connects, reads the room's Word file, applies the changes after that file, and returns the document and the session.
+Call `createOrderedCollaboration` with a transport, the room's name, and the code version. It connects, reads the room's file and its base, applies the changes after that file, and returns the document and the session.
 
 The following example connects an editor through the browser's WebSocket:
 
@@ -73,7 +75,8 @@ const handle = await createOrderedCollaboration({
   code: CORE_VERSION, // The @docx-editor.dev/core version
   identity: { actorId: user.id, name: user.name },
   person: { id: user.id, name: user.name, org: user.company },
-  wordFile: async (location) => fetchBytes(location),
+  roomFile: async (location) => fetchBytes(location),
+  wordBase: async (sha256) => fetchBytes(`/room-bases/${sha256}`),
   media: async (location, sha256) => fetchBytes(location + sha256),
   upload: async ({ location, sha256, contentType, bytes, signal }) =>
     storeBytes(location + sha256, contentType, bytes, signal),
@@ -95,9 +98,9 @@ Pass the person that your login gives the participant as `person`: a stable `id`
 
 The room writes each participant's changes under the Word name `Name (Org)`, or `Name` when `org` is empty. `orderedAuthorName` gives this name. The person ID decides whose a suggestion is: two participants of one company with the same name own only their own suggestions, and one participant in two tabs owns the same suggestions. A suggestion from the uploaded Word file has no person, so it belongs to no participant. No participant can give a suggestion another author: the room refuses that change with the reason `fixed-author`. A change of date stays allowed.
 
-The `wordFile` and `media` callbacks read from the locations that the room server names in `welcome`. The client checks each picture against its SHA-256 hash and content type before it shows the picture. Without `media`, pictures that other participants add show no image.
+The `roomFile` and `media` callbacks read from the locations that the room server names in `welcome`. The `wordBase` callback reads the base that the room's file names, by its SHA-256 hash, from your storage. The client checks each picture against its SHA-256 hash and content type before it shows the picture. Without `media`, pictures that other participants add show no image.
 
-The room's file can be a Word file or a checkpoint. The client tells them apart by the checkpoint's manifest part. For a checkpoint, the client reads each picture of the file through your `media` callback, as it reads the pictures that participants add, and waits for those reads before the editor's first document. A copy of a picture of the file needs no upload.
+The room's file is a checkpoint, never a Word file. A checkpoint holds no Word file: it names its base by its SHA-256 hash and size. The base is the Word file that the room was first opened from, without the pictures and other media that your media storage holds. The client reads the base through your `wordBase` callback and checks both before it opens the checkpoint. If the callback rejects, the session status changes to `error` with the code `blob-read`. If the bytes have another size or SHA-256, it changes to `error` with the code `invalid-baseline`. The client reads each picture of the file through your `media` callback, as it reads the pictures that participants add, and waits for those reads before the editor's first document. A copy of a picture of the file needs no upload.
 
 The `upload` callback stores a picture that a participant adds, at the location that `welcome` names for media, before any change that shows the picture goes to the room. Return `{ stored: true }` when your storage holds the bytes, or `{ stored: false, code }` when it refuses them. The codes are `blob-too-large`, `blob-hash`, `blob-type`, and `blob-quota`. The client takes back the edits that use a refused picture and reports them with the reason `blob-refused`. If the callback throws or rejects, the client tries again after the reconnect delays and when it connects again. The client aborts `signal` when the session ends.
 
@@ -210,15 +213,15 @@ The room server holds one `OrderedRoom` for each open room. `OrderedRoom` has no
 The following steps describe the server's tasks:
 
 1. Authenticate each connection, and make an `OrderedActor` from your login data. The actor gives the participant's person (`person`: ID, name, and company) and permissions, including whether the participant may write comments (`comments`). The room stamps that person on each change.
-1. Open the room's file under its number: a Word file with `openOrderedWordFile`, or a checkpoint with `openOrderedCheckpoint`. Clients open the same file the same way.
-1. Create the room with the document, `applyOrderedChange`, a policy, a clock, the change log after the Word file, and the media that your storage holds.
+1. When you make a room from a Word file, store the `wordBase.bytes` that `openOrderedWordFile` returns under their SHA-256 (`wordBase.sha256`) as the room's base, and serve them to participants by that hash. The base holds no picture. Store each part that `orderedPackageMedia(base)` lists under its SHA-256, then write the room's first file with `writeOrderedCheckpoint`. Participants then read every picture once, through your `media` callback.
+1. Open the room's file under its number with `openOrderedCheckpoint`. Read the base that `orderedCheckpointBase(bytes)` names from your storage, and pass its bytes as `wordBase`. Clients open the same file the same way.
+1. Create the room with the document, `applyOrderedChange`, a policy, a clock, the change log after the room's file, and the media that your storage holds.
 1. Decode each frame with `decodeOrderedClientMessage`. Treat every frame as untrusted. The decoder enforces the limits in `ORDERED_PROTOCOL_LIMITS`.
 1. Answer `hello`. If the room name or the code version does not match, send `reload`. If another person owns the namespace, close the connection. `namespaceOwner` returns the ID of the person who owns a namespace. Otherwise, send `welcome` with the changes from `joinSnapshot`.
 1. Pass `changes` and `decide` messages to `submit`. Store the accepted changes in your log first. Then send them to every participant, send the acks and refusals to the sender, and send `saved` when your storage holds them.
 1. Check `presence` messages with `admitOrderedPresence` before you send them to other participants.
 1. Accept media uploads at the location that you name in `welcome.blobs`. Check the bytes with `isOrderedMediaBytes` and `orderedBlobHash`, and store them under their SHA-256 hash.
 1. Check each upload before you store it. Keep the first `ORDERED_MEDIA_PREFIX` bytes while the rest streams to storage, and call `checkOrderedMediaPrefix(prefix, { contentType, size })`. If the answer is `invalid`, refuse the upload with `blob-type`, or with `blob-too-large` when the size is over the cap. If the answer is `whole`, check the stored file with `isOrderedMediaBytes` before you answer.
-1. When you make a room from a Word file, store each part that `orderedPackageMedia(base)` lists under its SHA-256, then write the room's first file with `writeOrderedCheckpoint`.
 
 The following example creates a room and handles one batch of changes:
 
@@ -227,17 +230,22 @@ import {
   OrderedRoom,
   applyOrderedChange,
   encodeOrderedServerMessage,
-  openOrderedWordFile,
+  openOrderedCheckpoint,
+  orderedCheckpointBase,
   suggestionsOnlyPolicy,
 } from '@docx-editor.dev/core/collaboration/ordered';
 
-const { document } = openOrderedWordFile(wordFileBytes, { file: 1 });
+const { sha256 } = orderedCheckpointBase(roomFileBytes);
+const { document } = openOrderedCheckpoint(roomFileBytes, {
+  file: fileNumber,
+  wordBase: await readBase(sha256),
+});
 const room = new OrderedRoom({
   document,
   applyChange: applyOrderedChange,
   policy: suggestionsOnlyPolicy(),
   now: () => Date.now(),
-  log: storedChanges, // The changes after this Word file, in order
+  log: storedChanges, // The changes after this file, in order
   blobs: mediaStore, // { has(sha256): boolean }
 });
 
@@ -262,35 +270,59 @@ function onChanges(connection, actor, changes) {
 }
 ```
 
-In this example, `wordFileBytes`, `storedChanges`, `mediaStore`, `appendToLog`, and `broadcast` are your server's own values and functions.
+In this example, `roomFileBytes`, `fileNumber`, `readBase`, `storedChanges`, `mediaStore`, `appendToLog`, and `broadcast` are your server's own values and functions.
 
 `submit` handles each change on its own. In order, it validates the batch, answers a change ID that it already applied with its order number, checks that the change's targets exist, asks the policy, and applies the change. If any step fails, the room refuses that change by name, and the document stays as it was. The other changes in the batch continue.
 
-`OrderedLocalRoom` runs the same server role inside one process, for tests and local hosts.
+`OrderedLocalRoom` runs the same server role inside one process, for tests and local hosts. Give it the room's file as `roomFile` and the base that the file names as `wordBase`.
 
 ### Restart and close a room
 
 To restart a room, open its file and create `OrderedRoom` with the stored log. If the log does not rebuild the document, the constructor throws `OrderedRoomOpenError` with one of these codes: `log-invalid`, `log-gap`, `log-repeated-id`, `log-stamp`, or `log-apply`.
 
-To close a room, write the document to a checkpoint with `writeOrderedCheckpoint`. A checkpoint holds the parts of the Word file, but names each picture, workbook, and embedded file by its SHA-256 in a manifest part instead of holding its bytes, so a close never writes the pictures again. Give the checkpoint the next file number, and start a new log. A client that joins with an earlier file number receives `reload` with the reason `file`.
+To close a room, call `closeOrderedRoom(room, base)` when no participant is connected. It does these steps:
 
-The checkpoint's manifest also keeps the person of each pending suggestion, by the revision IDs of its marks. A checkpoint opens with every person under any file number, so a checkpoint of one room can be file 1 of a new room. An exported Word file holds names only: `writeOrderedPackage`, `orderedPackageBytes`, and `composeOrderedPackage` never write a person ID.
+1. It removes the items that no change can show again, such as the words of a rejected insertion, so the room's file does not grow for the life of the room.
+1. It writes the room's next file: a checkpoint that holds the room's document as data, with the room's last order number. A checkpoint names its base and each picture, workbook, and embedded file by its SHA-256 instead of holding its bytes, so a close never writes the Word file or the pictures again.
 
-When the organiser's suggestion changes formatting or properties that a participant's pending suggestion changed, Word keeps one change record, under the later author. The checkpoint's manifest keeps each record that the later suggestion took over, so the earlier suggestion stays in a reopened room: when the organiser takes the later suggestion back, the earlier change shows again. To name the earlier suggestion on the later suggestion's card, call `orderedReplacedSuggestions(document, suggestion)`. It returns each suggestion whose records the given suggestion holds, with its author, person, date, `formattingKind`, and `formattingChanges`, in the terms of the review queue's items.
+The close writes no Word file. To keep a copy that Word opens, export one with `writeOrderedPackage`.
+
+`closeOrderedRoom` returns the file's `bytes`, their SHA-256 (`sha256`), the room's last order number (`order`), the base that the file names (`wordBase`: its `sha256` and `size`), and what the cleanup removed (`compaction`). The room in memory stays as it was, whatever the result. Then store the file:
+
+1. Upload `bytes` under the next file number, and check that the stored object has the SHA-256 `sha256`.
+1. Point the room's record to the new file.
+1. Delete the file and the log before the old ones, and start a new log. Keep the old file and its log until the next close. The log of the new file starts at order number 1.
+
+Keep a base while any room file names it. A room that starts from another room's checkpoint has the same base, the one that the first room's upload gave. You can compress the room's file for storage. If you do, stop the decompression at the engine's limit of one part, 64 MiB, because the file is untrusted.
+
+Until the room's record points to the new file, the old file and the log are the room's truth. If a step fails, keep both, report the error, and close the room again later. If the room's file does not open later, open the old file, create the room with the old log, and close the room again.
+
+A client that joins with an earlier file number receives `reload` with the reason `file`. The room on the new file refuses a change that a participant made before the close with the code `other-file`, and refuses the organiser's `revert` of a direct edit made before the close the same way. After a close, an undo of a participant's own edits from before the close changes nothing.
+
+A room that opens its checkpoint, under any file number, has the same document as the room that wrote it, so a checkpoint of one room can be file 1 of a new room:
+
+- Each suggestion keeps its ID and its person. Cards, decisions, and `orderedSuggestionsOfRevision` name the same suggestion IDs before and after a close. A Word file gets new suggestion IDs.
+- Who typed inside another participant's pending insertion, new row, new note, or new text box stays known. To read it, call `orderedUnitTyper(document, item, offset)`. It returns an `OrderedTyper` for the unit at `offset` of an item that a pending suggestion inserted: the namespace of the change that typed it and that namespace's person, the same before and after a close, or `null`. A room that opens the checkpoint knows the person of each of those namespaces, so `namespaceOwner` answers for them and refuses them to another person.
+- A change that Word shows with no change record, such as a control's value or the width a new column takes from its neighbour, keeps its earlier value, so a rejection after a close gives the same file as before it.
+
+If a later open refuses the room's file, the room does not open. You can start a new room from a Word file that you exported with `writeOrderedPackage`. That room has no history: its suggestions get new IDs, and every participant opens the room again.
+
+An exported Word file holds names only: `writeOrderedPackage`, `orderedPackageBytes`, and `composeOrderedPackage` never write a person ID or any other room fact of a checkpoint.
+
+A room file of version 5 or older, which an earlier release wrote, does not open: every open throws `OrderedWordFileError` with the reason `checkpoint-version`. Start such a room again from its Word file.
+
+When the organiser's suggestion changes formatting or properties that a participant's pending suggestion changed, Word keeps one change record, under the later author. The checkpoint keeps each record that the later suggestion took over, so the earlier suggestion stays in a reopened room: when the organiser takes the later suggestion back, the earlier change shows again. To name the earlier suggestion on the later suggestion's card, call `orderedReplacedSuggestions(document, suggestion)`. It returns each suggestion whose records the given suggestion holds, with its author, person, date, `formattingKind`, and `formattingChanges`, in the terms of the review queue's items.
 
 To export a Word file, write it with `writeOrderedPackage`. It gives the same bytes as `orderedPackageBytes`. It reads each picture that the checkpoint names, and each picture that the session added, through your `media` function, one at a time, so the server holds at most one picture during the write.
 
-Both writers hand the bytes to your `write` function front to back and wait for each call. If `media` rejects, or gives bytes of another size than the change or the checkpoint named, the writer stops with `OrderedRefusal` and the reason `missing-blob`. Discard the partial file in that case.
+`writeOrderedPackage` hands the bytes to your `write` function, front to back, and waits for each call. If `media` rejects, or gives bytes of another size than the change or the checkpoint named, the writer stops with `OrderedRefusal` and the reason `missing-blob`. Discard the partial file in that case. If the checkpoint's document is larger than the engine's limit of one part, 64 MiB, `closeOrderedRoom` and `writeOrderedCheckpoint` stop with the reason `too-many-items`. Keep the room's last checkpoint and its log.
 
-The following example writes the room's next file and a Word file to download:
+The following example closes the room, stores its next file, and writes a Word file to download:
 
 ```ts
-// The room's next file: no picture bytes are read.
-await writeOrderedCheckpoint(room.document, base, {
-  media: (sha256) => mediaStore.read(sha256),
-  // Send the next bytes to storage, for example one part of a multipart upload.
-  write: (chunk) => checkpointUpload.write(chunk),
-});
+// The room's next file, checked.
+const closed = closeOrderedRoom(room, base);
+await fileStore.put(nextFile, closed.bytes, { sha256: closed.sha256 });
 
 // A Word file to download: every picture is read from storage.
 await writeOrderedPackage(room.document, base, {
@@ -299,7 +331,7 @@ await writeOrderedPackage(room.document, base, {
 });
 ```
 
-In this example, `base` is the package that `openOrderedWordFile` or `openOrderedCheckpoint` returned, and `mediaStore`, `checkpointUpload`, and `exportUpload` are your server's own objects. `writeOrderedCheckpoint` reads `media` only for an ink part that the session added.
+In this example, `base` is the package that `openOrderedWordFile` or `openOrderedCheckpoint` returned, `nextFile` is the room's next file number, and `mediaStore`, `fileStore`, and `exportUpload` are your server's own objects.
 
 To write a Word file without comments, for example a final copy that keeps only the document and its tracked changes, pass `comments: 'remove'` to `writeOrderedPackage`, `orderedPackageBytes`, or `composeOrderedPackage`. The file then has no comment in any part. The body, headers, footers, notes, and text boxes lose their comment ranges and references. The comments part, the parts that hold comment threads and IDs, and any part that only those parts name, in turn, leave the file with their relationships and content types. For example, a picture that only a comment shows leaves the file, and so does the workbook of a chart in a comment. The room's comments are not written either. Tracked changes, the people part, and every other part stay as the default, `comments: 'keep'`, writes them.
 
@@ -335,10 +367,12 @@ A policy gives a verdict for each change before the room applies it. A policy re
 Under the suggestions-only policy, a participant who may only suggest cannot:
 
 - Change a header or a footer.
-- Edit inside another participant's pending suggestion.
+- Edit inside another participant's pending suggestion: type or delete in their inserted words, type in a row, a cell, a table, a note, a text box, a content control, or a link that they inserted, or format their inserted or deleted words.
 - Make a direct edit.
 - Accept or reject a suggestion.
 - Add to or take back another participant's suggestion.
+
+Typing at the start or the end of another participant's new link or content control is allowed, because the words go beside it, as in the editor alone. If the keyboard types inside a content control at its edge, the words go in the control, and the policy refuses them. Typing in the part of a link or content control that another participant's new paragraph split off is allowed, because Word marks only the new paragraph. A format on another participant's inserted or deleted words is refused, because Word records it inside their suggestion. A format that their words have already is allowed, because it records nothing. A property change on their paragraph, row, cell, or table is allowed. It is a suggestion of its own, as Word records it beside their suggestion. A direct edit, or an edit in a header or a footer, that changes nothing is allowed, such as a format that the words have already.
 
 No participant can add to or take back another participant's suggestion, because the change would be written under that participant's name. A content control's lock binds every participant.
 
@@ -385,14 +419,14 @@ The room refuses a change with an `OrderedRoomRefusalCode`:
 
 The policy codes are `policy-read-only`, `policy-decide`, `policy-furniture`, `policy-nested`, `policy-direct`, `policy-not-own`, `policy-comment`, and `policy-failed`. The suggestions-only policy can also give an `OrderedPolicyReason`, such as `furniture`, `nested`, or `others_suggestions`, which your application can report in its own messages.
 
-A policy gives its verdict before the room applies a change. It can also implement `checkApplied`, which judges what the change did once it applied, and the room takes the change back if `checkApplied` refuses it. The suggestions-only policy uses it for two rules. A party's direct edit, or a party's change in a header or footer, is accepted only when it makes no suggestion. A party's format or property change may not take over another person's pending record. If your `applyChange` wraps `applyOrderedChange`, pass the room's context on unchanged so that the room learns what the change did. If the room does not learn it, a policy with `checkApplied` refuses the change with `policy-failed`.
+A policy gives its verdict before the room applies a change. It can also implement `checkApplied`, which judges what the change did once it applied, and the room takes the change back if `checkApplied` refuses it. The suggestions-only policy uses it for three rules. A party's direct edit, or a party's change in a header or footer, is accepted only when it makes no suggestion. A direct edit that writes what the document has already, such as the same document protection, note properties, or watermark, makes no suggestion. A direct edit that types inside a pending insertion makes no suggestion of its own, because it joins that insertion, so the policy refuses it before it applies. A party's format is nested when it records a change in another person's inserted or deleted words. A party's format or property change may not take over another person's pending record. If your `applyChange` wraps `applyOrderedChange`, pass the room's context on unchanged so that the room learns what the change did. If the room does not learn it, a policy with `checkApplied` refuses the change with `policy-failed`.
 
 The room sends `reload` when a client must open the room again. The reason is one of these values:
 
 | Reason     | Cause                                                                |
 | ---------- | -------------------------------------------------------------------- |
 | `version`  | The client's protocol or code version is not the room's version.     |
-| `file`     | The room moved to another Word file.                                 |
+| `file`     | The room moved to another file.                                      |
 | `protocol` | The client sent a frame that the room cannot read.                   |
 | `closed`   | The room closed.                                                     |
 | `writer`   | Another server process took the room.                                |
@@ -400,7 +434,7 @@ The room sends `reload` when a client must open the room again. The reason is on
 
 After a reload, `onReload` receives the reason and the participant's unsent changes. Open the room again with a new session. Show the unsent changes to the participant, because the new session does not send them for you.
 
-If a room's file is not a checkpoint of this engine's format and version, `openOrderedCheckpoint` throws `OrderedWordFileError` with the reason `not-checkpoint`, `checkpoint-format`, `checkpoint-version`, or `checkpoint-manifest`. A manifest whose persons or takeovers do not match the file gives `checkpoint-manifest`. `openOrderedWordFile` refuses a checkpoint with the reason `checkpoint`.
+If a room's file is not a checkpoint of this engine's format and version, `openOrderedCheckpoint` throws `OrderedWordFileError` with the reason `not-checkpoint`, `checkpoint-format`, `checkpoint-version`, `checkpoint-base`, or `checkpoint-content`. The reason `checkpoint-base` means that the base bytes have another size or SHA-256 than the checkpoint names. A checkpoint whose fields do not read, do not fit the document's rules, or name media that do not fit the base gives `checkpoint-content`. `openOrderedWordFile` refuses a checkpoint with the reason `checkpoint`, and every open refuses a room file of version 5 or older with the reason `checkpoint-version`.
 
 ## Limits
 

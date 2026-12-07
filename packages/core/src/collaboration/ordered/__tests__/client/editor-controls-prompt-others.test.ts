@@ -4,7 +4,10 @@
 // typing there is refused as inside the other person's suggestion, as today's check refuses it
 // (`others_suggestions`), so every copy and the saved file keep that suggestion. The organiser
 // types over it as the editor alone does: the prompt goes, with the suggestion on it, and undo
-// brings both back.
+// brings both back. Another person's discussion that ends inside the prompt keeps its end and
+// its reference beside typed words, as the editor alone keeps them; a reject would show the prompt
+// again with the end after it, so a party's typing there is refused as nested too, as today's
+// check refuses it (`others_markers`). One that ends after the prompt comes back where it was.
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { serializeOoxmlPart } from '../../../../store/package/ooxml-serialize.ts';
@@ -13,7 +16,7 @@ import { orderedCards } from '../../decide.ts';
 import type { OrderedDocument } from '../../model/types.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import { mount } from '../matrix/engine.ts';
-import { docx, p, t } from '../word-fixtures.ts';
+import { docx, MATRIX_EXTRAS, p, t } from '../word-fixtures.ts';
 import {
   caretAt,
   closeAll,
@@ -28,6 +31,8 @@ import {
   surface,
   type Person,
 } from './editor-harness.ts';
+import { sameAsAlone, select } from './links-harness.ts';
+import { reviewTestModule } from './review-module.ts';
 
 afterEach(closeAll);
 
@@ -163,4 +168,129 @@ describe('the organiser types over it as the editor alone does', () => {
       expect(bobsCards(room.room.document)).toHaveLength(1);
       expect(await reopenedCards(cy)).toBe(1);
     });
+});
+
+describe("another person's discussion that ends inside the prompt", () => {
+  /** Cara's discussion (`w:id` 0, in the comments part) starts before the control. */
+  const FILE = docx(
+    p(
+      '<w:commentRangeStart w:id="0"/>' +
+        t('Name: ') +
+        sdt(
+          '<w:showingPlcHdr/><w:text/>',
+          t('Click or tap', FACE) +
+            '<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>' +
+            t(' here to enter text.', FACE)
+        ) +
+        t(' end.')
+    ) + p(t('Signed here.')),
+    MATRIX_EXTRAS
+  );
+  /** The words of the prompt before the discussion's end. */
+  const endsAfter = (xml: string) => {
+    const content = /<w:sdtContent>(.*?)<w:commentRangeEnd w:id="0"\/>/s.exec(xml)?.[1] ?? '';
+    return [...content.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((m) => m[1]).join('');
+  };
+  const markers = (xml: string) =>
+    ['<w:commentRangeEnd w:id="0"/>', '<w:commentReference w:id="0"/>'].map(
+      (marker) => xml.split(marker).length - 1
+    );
+
+  test("a party's typing is refused as nested, and every copy keeps its range", async () => {
+    const room = localRoom(FILE, { policy: suggestionsOnlyPolicy() });
+    const cy = await join(room, 'Cy', { wordFile: FILE });
+    const olga = await join(room, 'Olga', { wordFile: FILE, mode: 'edit', login: ORGANISER });
+    caretAt(cy, 0, 6);
+    surface(cy).insertPlainText('Q');
+    await settle();
+    expect(cy.refusals.map((r) => `${r.code}:${r.reason}`)).toEqual(['ordered-refused:nested']);
+    converged(room, cy, olga);
+    for (const person of [cy, olga]) {
+      expect(editorTexts(person)[0]).toBe(`Name: ${PROMPT} end.`);
+      expect(endsAfter(editorXml(person))).toBe('Click or tap');
+    }
+  });
+
+  test("the organiser's typing keeps its end and reference on every copy, after undo and a reopen", async () => {
+    const room = localRoom(FILE, { policy: suggestionsOnlyPolicy() });
+    const olga = await join(room, 'Olga', { wordFile: FILE, mode: 'edit', login: ORGANISER });
+    const cy = await join(room, 'Cy', { wordFile: FILE });
+    caretAt(olga, 0, 6);
+    surface(olga).insertPlainText('Q');
+    await settle();
+    expect(olga.refusals).toEqual([]);
+    converged(room, olga, cy);
+    expect(editorTexts(cy)[0]).toBe('Name: Q end.');
+    expect(markers(editorXml(cy))).toEqual([1, 1]);
+    const saved = new Uint8Array(await olga.editor.save());
+    const reopened = openOrderedWordFile(saved, { file: 2 }).document;
+    expect(reopened.commentRanges.get('0')?.end).not.toBeNull();
+    expect(reopened.commentRanges.get('0')?.reference).not.toBeNull();
+    surface(olga).undo();
+    await settle();
+    converged(room, olga, cy);
+    expect(editorTexts(cy)[0]).toBe(`Name: ${PROMPT} end.`);
+    expect(markers(editorXml(cy))).toEqual([1, 1]);
+  });
+
+  test("a party's typing over a prompt it ends after: a reject gives the range back", async () => {
+    const edge = docx(
+      p(
+        '<w:commentRangeStart w:id="0"/>' +
+          t('Name: ') +
+          sdt(
+            '<w:showingPlcHdr/><w:text/>',
+            t(PROMPT, FACE) +
+              '<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>'
+          ) +
+          t(' end.')
+      ) + p(t('Signed here.')),
+      MATRIX_EXTRAS
+    );
+    const review = reviewTestModule();
+    const room = localRoom(edge, { policy: suggestionsOnlyPolicy() });
+    const cy = await join(room, 'Cy', { wordFile: edge, review });
+    const olga = await join(room, 'Olga', {
+      wordFile: edge,
+      mode: 'edit',
+      login: ORGANISER,
+      review,
+    });
+    caretAt(cy, 0, 6);
+    surface(cy).insertPlainText('Q');
+    await settle();
+    expect(cy.refusals).toEqual([]);
+    converged(room, cy, olga);
+    expect(editorTexts(olga)[0]).toBe('Name: Q end.');
+    olga.editor.exec({ type: 'resolveAllReviewChanges', action: 'reject', scope: 'document' });
+    await settle();
+    converged(room, cy, olga);
+    for (const person of [cy, olga]) {
+      expect(editorTexts(person)[0]).toBe(`Name: ${PROMPT} end.`);
+      expect(endsAfter(editorXml(person))).toBe(PROMPT);
+      expect(markers(editorXml(person))).toEqual([1, 1]);
+    }
+  });
+
+  test('typed words go before its end and reference, where the editor alone puts them', async () => {
+    await sameAsAlone(FILE, 'suggesting', [
+      (e) => (select(e, 0, 6), e.exec({ type: 'insertText', text: 'Q' })),
+    ]);
+    const blockFile = docx(
+      p('<w:commentRangeStart w:id="0"/>' + t('Name:')) +
+        sdt(
+          '<w:showingPlcHdr/>',
+          p(
+            t('Click or tap', FACE) +
+              '<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>' +
+              t(' here to enter text.', FACE)
+          )
+        ) +
+        p(t('Signed here.')),
+      MATRIX_EXTRAS
+    );
+    await sameAsAlone(blockFile, 'suggesting', [
+      (e) => (select(e, 1, 0), e.exec({ type: 'insertText', text: 'Q' })),
+    ]);
+  });
 });

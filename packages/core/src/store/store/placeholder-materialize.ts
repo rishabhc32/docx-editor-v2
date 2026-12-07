@@ -21,6 +21,7 @@ import { WML_NAMESPACE_URI } from '../package/ooxml-shared.ts';
 import type { OoxmlElement, OoxmlNode, OoxmlPart } from '../package/ooxml-tree.ts';
 import { usedParaIds, w14PrefixInScopeAt, withFreshParaIds } from '../package/para-id.ts';
 import { actorScopedSeed } from '../package/actor-scoped-ids.ts';
+import { promptBlocksFor } from './content-control-prompt-glossary.ts';
 import { showsPromptWhenEmpty } from './content-control-prompt-kinds.ts';
 import { editedProperties, promptFor, textRun, wmlElement } from './tree-op-content-controls.ts';
 import {
@@ -124,7 +125,7 @@ export function materializeGlossaryPlaceholders(pkg: OoxmlPackage, part: OoxmlPa
     const hostPrefix = w14PrefixInScopeAt(part, target.control);
     let children: readonly OoxmlNode[] | null = null;
     if (block) {
-      const cloned = block.blocks.map((entry, position) =>
+      const cloned = promptBlocksFor(pkg, part, block.blocks).map((entry, position) =>
         withFreshParaIds(
           cloneWithNewIds(entry, nextId),
           paraIds,

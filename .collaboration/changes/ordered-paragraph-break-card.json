@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A Word file writes a paragraph's inserted or struck mark, and each paragraph's struck runs, with a revision id of their own, so a room opened from that file read one pasted paragraph or one deletion over a break as several suggestions, each on a card of its own, where the live room showed one. One person's words and their Enter, typed apart, were two cards live and after a reopen, where Word and the editor alone review them as one insertion.",
+  "after": "A paragraph mark and the unit beside it over the break join one card when one person inserted both, or struck both at the same depth, within a minute of each other, as Word and the editor alone review them. A room opened from the saved Word file shows the cards the live room showed, and each card decides both ways.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. Cards are derived from the document on each read and are not stored, so a log that an earlier build accepted opens with the joined cards. A join never puts a second person's suggestion on a card, and no policy verdict changes.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/paragraph-break-cards.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/notes.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-paragraph-break-cards.test.ts"
+  ],
+  "changeset": "ordered-paragraph-break-card",
+  "migration": null
+}

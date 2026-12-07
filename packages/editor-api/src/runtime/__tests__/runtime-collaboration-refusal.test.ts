@@ -25,6 +25,7 @@ import { reviewModule } from '../../../../pro/src/index.ts';
 import { DocxEditor } from '../../browser.ts';
 import { isDocxEditorError } from '../errors.ts';
 import { docx, p } from './support/docx.ts';
+import { firstRoomFile } from './support/ordered-room.ts';
 
 const run = (text: string) => `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`;
 /** A Word table of contents: the heading, then the field over one row, in its control. */
@@ -40,6 +41,7 @@ const FILE = docx(
     p('Terms') +
     p('Body text.')
 );
+const FIRST = firstRoomFile(FILE);
 
 const closers: (() => void)[] = [];
 afterEach(() => {
@@ -84,7 +86,8 @@ async function seat(room: OrderedLocalRoom, name: string, organiser: boolean) {
     room: 'room-1',
     code: 'test',
     identity: { actorId: name.toLowerCase(), name },
-    wordFile: async () => FILE,
+    roomFile: async () => (await FIRST).roomFile,
+    wordBase: async () => (await FIRST).wordBase,
     upload: room.uploader(login),
     schedule: null,
     onRefused: (report) => refusals.push(report),
@@ -153,7 +156,12 @@ describe("an ordered room's refusal through the editing API", () => {
     ['Ana', false],
   ] as const) {
     test(`${name}: a header write through the API is refused by name`, async () => {
-      const room = new OrderedLocalRoom({ room: 'room-1', wordFile: FILE, file: 1, code: 'test' });
+      const room = new OrderedLocalRoom({
+        room: 'room-1',
+        ...(await FIRST),
+        file: 1,
+        code: 'test',
+      });
       const person = await seat(room, name, organiser);
       const before = bodyText(person.editor);
       expectNamedRefusal(await failure(writeHeader(person.runtime)), person.refusals, {
@@ -172,7 +180,12 @@ describe("an ordered room's refusal through the editing API", () => {
     ['Ana', false],
   ] as const) {
     test(`${name}: the table of contents' heading is editable in a room`, async () => {
-      const room = new OrderedLocalRoom({ room: 'room-1', wordFile: FILE, file: 1, code: 'test' });
+      const room = new OrderedLocalRoom({
+        room: 'room-1',
+        ...(await FIRST),
+        file: 1,
+        code: 'test',
+      });
       const person = await seat(room, name, organiser);
       await typeAtEnd(person.runtime, !organiser, 0);
       await settle();

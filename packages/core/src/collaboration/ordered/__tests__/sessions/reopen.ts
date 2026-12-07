@@ -24,7 +24,12 @@
 
 import { REVISION_ROLE, revisionIdFor } from '../../model/revision-ids.ts';
 import { isHidden } from '../../model/document.ts';
-import type { OrderedDocument, OrderedItem, OrderedStory } from '../../model/types.ts';
+import type {
+  OrderedDocument,
+  OrderedItem,
+  OrderedPartRevision,
+  OrderedStory,
+} from '../../model/types.ts';
 
 const FIXED_ROLES = Object.values(REVISION_ROLE).filter((role) => typeof role === 'string');
 
@@ -192,6 +197,17 @@ export function liveOf(live: OrderedDocument, again: OrderedDocument): Map<strin
       return theirs?.author === attribution?.author && theirs?.date === attribution?.date;
     });
     if (match !== undefined) out.set(reopened, match);
+  }
+  // A styles part record has no story role: the save keeps its `w:id`, author and date, so it
+  // matches the live record of the same style and element (`load/part-revisions.ts`)
+  const partKey = (r: OrderedPartRevision) =>
+    JSON.stringify([r.part, r.element, r.styleId ?? null, r.revision]);
+  const liveParts = new Map<string, string>();
+  for (const [id, revision] of live.partRevisions)
+    if (live.suggestions.get(id)?.status === 'pending') liveParts.set(partKey(revision), id);
+  for (const [id, revision] of again.partRevisions) {
+    const match = liveParts.get(partKey(revision));
+    if (match !== undefined) out.set(id, match);
   }
   return out;
 }

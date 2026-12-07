@@ -110,16 +110,21 @@ export function isRangeEnd(node: OoxmlNode): boolean {
   return node.kind !== 'textValue' && RANGE_END_NAMES.has(node.localName);
 }
 
-/** Content that can sit beside a display run without being one: history and zero-length marks. */
-export function isInertInline(node: OoxmlNode): boolean {
-  if (isWhitespaceText(node)) return true;
+/** A zero-length mark: a range's start or end, a bookmark's, a proofing mark. */
+export function isZeroLengthMark(node: OoxmlNode): boolean {
   if (node.kind === 'textValue') return false;
-  if (node.kind === 'revisionDelete' || node.kind === 'revisionMoveFrom') return true;
   if (isRangeMarkerKind(node.kind) || node.kind === 'bookmarkStart') return true;
   return (
     node.namespaceUri === WML_NAMESPACE_URI &&
     (RANGE_END_NAMES.has(node.localName) || INERT_INLINE_NAMES.has(node.localName))
   );
+}
+
+/** Content that can sit beside a display run without being one: history and zero-length marks. */
+export function isInertInline(node: OoxmlNode): boolean {
+  if (isWhitespaceText(node)) return true;
+  if (node.kind === 'revisionDelete' || node.kind === 'revisionMoveFrom') return true;
+  return isZeroLengthMark(node);
 }
 
 export function paragraphOf(nextId: () => string, children: readonly OoxmlNode[]): OoxmlNode {

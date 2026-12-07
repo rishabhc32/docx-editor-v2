@@ -11,6 +11,7 @@ If you operate an application, see [Collaboration versions and upgrades](../site
 | Understand what makes a change breaking | [Understand compatibility](#understand-compatibility) |
 | Submit a fix or feature | [Contributor workflow](#contributor-workflow) |
 | Change the collaboration format | [Document a migration](#document-a-migration) |
+| Change the ordered room checkpoint format | [Ordered room checkpoints](#ordered-room-checkpoints) |
 | Diagnose a failed check | [Troubleshoot a compatibility check](#troubleshoot-a-compatibility-check) |
 | Prepare a release or capture its baseline | [Release gate and baseline maintenance](#release-gate-and-baseline-maintenance) |
 | Upgrade stored collaboration data | [Operator migration checklist](#operator-migration-checklist) |
@@ -47,6 +48,17 @@ Compatibility includes behavior, not only the names of stored fields. For exampl
 A fix can also preserve the format. For example, a split operation can stop writing incorrect replacement identities for text that it moves to another paragraph. Released readers already understand the corrected writes. The old writer still has its original bug, but that does not make the corrected representation incompatible.
 
 Test the fixed writer against released readers. Also test ordinary editing with both versions as writers. Do not require released code to contain a later fix.
+
+### Ordered room checkpoints
+
+An ordered room saves its document as a _checkpoint_. Version 6 is the room's item list as JSON text. Its header names the room's base, the Word file that the room first opened, by its SHA-256 and size; the host stores that file beside it. Version 5 held the room's Word file with a manifest part, `/ordered-checkpoint.json`. Ordered rooms were not in use before version 6, so every open refuses a file of version 5 or older as `checkpoint-version`. A room then starts from a Word file: the host writes the room's first file as a checkpoint of it, so a room's file is always a checkpoint. Once ordered rooms are in use, a checkpoint that one release writes must open in every later release, so its format follows these rules:
+
+- **Move the version for every format change.** The version 6 reader is strict: it refuses a field that it does not know. A change that adds, removes, or changes a field moves `version`. `reads` names the lowest reader version that reads the file, and a reader refuses a file whose `reads` is past its own version as `checkpoint-version`.
+- **Keep a reader for every version.** A room's file stays in storage until the room's next close, and the room's log is deleted after the close. Keep the reader of each version that rooms in use hold: a file of such a version opens and writes the current version at its next close. The engine writes only the current version.
+- **Give a new meaning a new version.** If a field keeps its name but gets another meaning, move the version, and give the reader one upgrade step from the earlier version.
+- **Keep the golden checkpoints.** `packages/core/src/collaboration/ordered/__tests__/fixtures/checkpoints-v6/` holds checkpoints of version 6, each with its base and its fold print. `checkpoint-golden.test.ts` opens each one and compares the print. Never write a golden checkpoint of a released version again. If a release changes what a print shows, write the print again and explain why in the pull request.
+
+The checkpoint format is separate from the Yjs collaboration format. A checkpoint change still needs a decision from `bun run collaboration:change`.
 
 ## Decide whether a change is compatible
 

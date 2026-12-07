@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy refused a party's new column whose new cells take their width from another person's pending new cell, as nested: the engine once planned that cell's insertion with the organiser's reject of the party's column.",
+  "after": "The engine decides each new column alone, and a reject gives the width back to the cell before it, so the policy allows such a column, as the host's check does. A lender that holds another person's pending property record is still refused.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room allows more column changes; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-columns-side-by-side.test.ts"
+  ],
+  "changeset": "ordered-column-beside-new-cell",
+  "migration": null
+}

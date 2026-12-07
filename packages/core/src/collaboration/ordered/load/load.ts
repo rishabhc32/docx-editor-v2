@@ -8,9 +8,8 @@ import type { OoxmlPackage } from '../../../store/package/ooxml-package.ts';
 import type { OoxmlElement, OoxmlNode, OoxmlPart } from '../../../store/package/ooxml-tree.ts';
 import { DEFAULT_LIMITS } from '../../../store/runtime/limits.ts';
 import { addOrderedStory, createOrderedDocument } from '../model/document.ts';
-import type { OrderedPerson } from '../model/person.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
-import { reserveFileRevisionId } from '../model/revision-ids.ts';
+import { PROMPT_RECORD_ROLES, reserveFileRevisionId } from '../model/revision-ids.ts';
 import { BLOCK_TOKENS, type OrderedDocument, type OrderedItem } from '../model/types.ts';
 import { attributeOf, isWml } from '../ooxml-nodes.ts';
 import { loadBlocks } from './blocks.ts';
@@ -27,14 +26,15 @@ import {
   newLoadState,
   NOTE_MARK_ROLES,
   RevisionReader,
+  withFileLabels,
 } from './state.ts';
 
 /** Bounds on a load. A caller may lower them, never raise them. @public */
 export interface OrderedLoadOptions {
   /**
-   * The room's Word file number. Every space the load makes holds it, so an address from
-   * another Word file of the room never resolves in this document (design D8). The room and
-   * every client load one file with the same number, so their addresses agree. Default 0.
+   * The room's file number. Every space the load makes holds it, so an address from another
+   * file of the room never resolves in this document (design D8). The room and every client load
+   * one file with the same number, so their addresses agree. Default 0.
    */
   readonly file?: number;
   /** Most items in the whole document. Default and ceiling: the engine's element budget. */
@@ -46,18 +46,6 @@ export interface OrderedLoadOptions {
    * `w:placeholder`. {@link loadOrderedPackage} reads them from the package.
    */
   readonly placeholders?: ReadonlyMap<string, readonly OoxmlNode[]>;
-  /**
-   * The persons of a room checkpoint's items by revision `w:id` (`openOrderedCheckpoint` reads
-   * them): a suggestion read from a mark with one of these ids is that person's. Default: none,
-   * so every suggestion is the file's own, with no person.
-   */
-  readonly persons?: ReadonlyMap<string, OrderedPerson>;
-  /**
-   * The persons of a room checkpoint's comments by comment `w:id` (`openOrderedCheckpoint` reads
-   * them): a comment with one of these ids is that person's. Default: none, so every comment is
-   * the file's own, with no person.
-   */
-  readonly commentPersons?: ReadonlyMap<string, OrderedPerson>;
 }
 
 const STORY_ROOTS = new Set(['document', 'hdr', 'ftr', 'footnotes', 'endnotes']);
@@ -84,7 +72,7 @@ export function orderedStoryParts(pkg: OoxmlPackage): Map<string, OoxmlPart> {
 }
 
 /** Compares story part names: the main document first, then the others by name. */
-function byStoryOrder(main: string): (a: string, b: string) => number {
+export function byStoryOrder(main: string): (a: string, b: string) => number {
   return (a, b) => {
     if (a === main) {
       return -1;
@@ -111,6 +99,25 @@ export function storyBlocksOf(part: OoxmlPart): readonly OoxmlNode[] {
   return body.children;
 }
 
+const LOADED = new WeakMap<OrderedDocument, OoxmlPackage>();
+
+/**
+ * The package a document was loaded from, which the settings writes go over
+ * (`compose/settings.ts`); null for a document loaded from none.
+ */
+export function loadedPackageOf(doc: OrderedDocument): OoxmlPackage | null {
+  return LOADED.get(doc) ?? null;
+}
+
+/**
+ * Record the package a document's stories came from, and what it says about headers and footers
+ * outside them: a load, and the open of a checkpoint over its base package.
+ */
+export function recordLoadedPackage(doc: OrderedDocument, pkg: OoxmlPackage): void {
+  recordFurniture(doc, pkg);
+  LOADED.set(doc, pkg);
+}
+
 /**
  * Load a package's stories as one ordered document, with the prompts its glossary holds.
  *
@@ -129,7 +136,7 @@ export function loadOrderedPackage(
   recordFileNames(doc, pkg);
   recordFileLists(doc, pkg);
   recordFileStores(doc, pkg);
-  recordFurniture(doc, pkg);
+  recordLoadedPackage(doc, pkg);
 
   // After the stories, so their suggestion ids stay as they were
   loadPartRevisions(doc, pkg);
@@ -140,7 +147,7 @@ export function loadOrderedPackage(
     }
   }
 
-  loadComments(doc, pkg, stories.values(), budget, options.commentPersons);
+  loadComments(doc, pkg, stories.values(), budget);
   return doc;
 }
 
@@ -239,27 +246,62 @@ function loadStories(
   budget: LoadBudget
 ): OrderedDocument {
   const doc = createOrderedDocument(options.file ?? 0);
-  for (const [name, blocks] of options.placeholders ?? []) doc.placeholders.set(name, blocks);
+  for (const [name, blocks] of options.placeholders ?? []) {
+    doc.placeholders.set(name, blocks);
+  }
 
-  // No fixed suggestion: each file revision is its own, with the person a checkpoint names
-  const revisions = new RevisionReader(doc, undefined, options.persons);
+  // No fixed suggestion: each file revision is its own
+  const revisions = new RevisionReader(doc);
+
+  // Every part's revision ids first, so an id the load mints (a move's range markers that the
+  // file did not write) never repeats one a later part holds
   for (const [name, part] of parts) {
-    if (!isOrderedStoryPart(part))
+    if (!isOrderedStoryPart(part)) {
       throw new OrderedRefusal('malformed-story', `${name} is not a story`);
+    }
+
+    collectOriginals(doc, part.root);
+  }
+
+  for (const [name, part] of parts) {
     const notes = isWml(part.root, 'footnotes') || isWml(part.root, 'endnotes');
     const state = newLoadState(doc, name, revisions, budget, notes ? NOTE_MARK_ROLES : MARK_ROLES);
     loadBlocks(state, storyBlocksOf(part), 1);
-    const items = withLoadedSections(state, part, itemsWithPrompts(state));
+    const items = withFileLabels(withLoadedSections(state, part, itemsWithPrompts(state)));
     checkEndsWithMark(name, items);
-    collectOriginals(doc, part.root);
 
     // The main document's text boxes are stories of their own (group 9.9)
     loadTextBoxStories(doc, addOrderedStory(doc, name, part, items), revisions, budget);
   }
 
+  // A prompt the glossary kept may hold a change record (a format on the prompt before content
+  // filled its control): each is a suggestion, read as the stories' marks are, so a decision
+  // reaches it when the prompt shows again
+  for (const blocks of doc.placeholders.values()) {
+    for (const block of blocks) {
+      readPromptRecords(revisions, block);
+    }
+  }
+
   linkNewNotes(doc);
   linkStruckNotes(doc);
   return doc;
+}
+
+/** The suggestion of each change record in a prompt the glossary kept. */
+function readPromptRecords(revisions: RevisionReader, node: OoxmlNode): void {
+  if (node.kind === 'textValue') {
+    return;
+  }
+
+  const role = PROMPT_RECORD_ROLES.get(node.localName);
+  if (role !== undefined && isWml(node, node.localName)) {
+    revisions.suggestionFor(node, role);
+  }
+
+  for (const child of node.children) {
+    readPromptRecords(revisions, child);
+  }
 }
 
 /** Every inline item must belong to a paragraph: nothing but blocks after the last mark. */

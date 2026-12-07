@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A table press joined its author's first pending cell record in a row it changed, also a pending column's lent width, which has no change record. So a row height in a row of the author's own new column took the column's date, and took over the author's earlier row height's grid record and its records on cells that also held the column. The live save wrote the grid record under the later height's w:id; the file reopened wrote it under the table record's.",
+  "after": "A press joins only a pending cell record that has a change record, as the engine reads a cell's w:tcPrChange. A later height leans on the table's record and leaves the earlier height's records and date as they were, so the grid record keeps the table record's w:id live, after a save and a reopen, and after a fold.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. A log replays with the new rule, so a press made in a row of its author's pending column no longer raises the version of the suggestions it took records from; a decision logged on an earlier build that named such a raised version is refused as stale on replay. Only the saved Word file's dates and grid record ids and such decisions change.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/row-height-table-record.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-row-height-reopen.test.ts"
+  ],
+  "changeset": "ordered-row-height-own-column",
+  "migration": null
+}

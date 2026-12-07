@@ -10,7 +10,7 @@ import type { OoxmlPackage } from '../../../../store/package/ooxml-package.ts';
 import { serializeOoxmlPart } from '../../../../store/package/ooxml-tree.ts';
 import { docx, p, R, t, WML_CT } from '../word-fixtures.ts';
 import { closeAll, join, localRoom, ORGANISER, settle, surface } from './editor-harness.ts';
-import { alone, converged, roomFile, storyAsRead, type Act } from './links-harness.ts';
+import { alone, converged, exportedRoom, storyAsRead, type Act } from './links-harness.ts';
 
 afterEach(closeAll);
 
@@ -71,7 +71,7 @@ test("the editing API's document properties reach the other copy and the room's 
   for (const person of [olive, oscar])
     expect(documentProperty(surface(person).session.currentPackage(), 'title')).toBe('New title');
   const editorAlone = await alone(FILE, 'Olive', 'edit', setTitle);
-  const saved = roomFile(room.room.document, FILE);
+  const saved = exportedRoom(room, FILE);
   expect(documentProperty(saved, 'title')).toBe(documentProperty(editorAlone, 'title'));
   expect(serializeOoxmlPart(saved.parts.get('/docProps/core.xml')!)).toBe(
     serializeOoxmlPart(editorAlone.parts.get('/docProps/core.xml')!)
@@ -86,7 +86,7 @@ test("the editing API's deletion of a header's bookmark reaches the other copy a
   await settle(20);
   converged(room, [olive, oscar]);
   const editorAlone = await alone(FILE, 'Olive', 'edit', deleteMark);
-  const saved = roomFile(room.room.document, FILE);
+  const saved = exportedRoom(room, FILE);
   expect(headerAsRead(saved)).not.toContain('bookmarkStart');
   expect(headerAsRead(saved)).toBe(headerAsRead(editorAlone));
 });

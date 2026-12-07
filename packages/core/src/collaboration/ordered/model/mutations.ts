@@ -124,6 +124,7 @@ const LABEL_KEYS = [
   'fmts',
   'cancelledFmts',
   'props',
+  'takenBackLendings',
   'move',
   'retracted',
   'taken',
@@ -199,6 +200,33 @@ export function insertItems(
 }
 
 /**
+ * Move consecutive items to right after `after`, as they are: no unit changes its address.
+ */
+export function moveItems(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  items: readonly OrderedItem[],
+  after: OrderedItem
+): void {
+  const [first] = items;
+  if (first === undefined) {
+    return;
+  }
+
+  const before = story.tree.prev(first);
+  const put = (at: OrderedItem | null): void => {
+    for (const item of items) {
+      story.tree.remove(item);
+    }
+
+    story.tree.insertAfter(at, items);
+  };
+  put(after);
+  recordUndo(doc, () => put(before));
+  touch(doc, namedBy(items));
+}
+
+/**
  * Put `next` in the place of `old`: consecutive items of one space whose units `next` holds
  * again, cut another way (typing that grows an item).
  * No unit changes its address.
@@ -229,8 +257,11 @@ export function replaceItems(
 }
 
 /**
- * A new pending suggestion. Its id is `id`, or minted from the document's counter.
+ * A new pending suggestion. Its id is `id`, or minted from the document's counter past every id
+ * the document holds (a checkpoint keeps each suggestion's id, a minted one too).
  *
+ * @throws OrderedRefusal `name-taken` when the document holds `id`: a change id used again after
+ *   a fold, which the room no longer knows, mints the ids it minted before.
  * @public
  */
 export function newSuggestion(
@@ -238,9 +269,17 @@ export function newSuggestion(
   attribution: OrderedAttribution,
   id?: string
 ): OrderedSuggestion {
+  if (id !== undefined && doc.suggestions.has(id)) {
+    throw new OrderedRefusal('name-taken', id);
+  }
+
   doc.counters.suggestion += 1;
-  const sid = id ?? `S${doc.counters.suggestion}`;
-  if (doc.suggestions.has(sid)) throw new RangeError(`The suggestion ${sid} already exists.`);
+  let sid = id ?? `S${doc.counters.suggestion}`;
+  while (doc.suggestions.has(sid)) {
+    doc.counters.suggestion += 1;
+    sid = `S${doc.counters.suggestion}`;
+  }
+
   const suggestion: OrderedSuggestion = {
     id: sid,
     attribution,
@@ -260,7 +299,7 @@ export function nextSeq(doc: OrderedDocument): number {
 }
 
 /**
- * Change a suggestion's status. Every item it labels gets its sums again; nothing moves.
+ * Change a suggestion's status. Every item it labels gets its sums again; no item moves.
  *
  * @public
  */

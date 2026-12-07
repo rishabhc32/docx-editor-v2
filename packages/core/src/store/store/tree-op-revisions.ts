@@ -4,6 +4,7 @@ import {
   heldOnlyResolvedMarks,
   heldOnlyResolvedRowProperties,
   isInertMarker,
+  partlyRemovedBookmarkMarkers,
 } from './revision-marker-content.ts';
 import { retainedNestedRowSites } from './revision-table-preserve-nested.ts';
 import { unboundTableHistories } from './revision-table-unbound-history.ts';
@@ -71,7 +72,7 @@ import {
   REVISION_PROPERTY_CONTAINERS,
   preservedRevisionProperty,
   validRevisionPropertyRecord,
-  restoredSectionProperties,
+  rejectedPropertyChildren,
   numberingChangeSite,
   validNumberingRevision,
 } from './revision-property-records.ts';
@@ -594,7 +595,12 @@ function rebuildChildren(children: readonly OoxmlNode[], plan: RebuildPlan): Oox
     if (heldOnlyResolvedRowProperties(child, plan.dropMarks)) continue;
     if (child.kind !== 'textValue' && plan.restoreProperties.has(child.id)) continue;
     const action = child.kind === 'textValue' ? undefined : plan.actions.get(child.id);
-    if (action === 'remove') continue;
+    if (action === 'remove') {
+      if (isContentRevisionKind(child.kind)) {
+        for (const marker of partlyRemovedBookmarkMarkers(child as OoxmlElement)) out.push(marker);
+      }
+      continue;
+    }
     if (child.kind !== 'textValue' && (action === 'unwrap' || action === 'restore')) {
       // The wrapper goes; its content stays and is rebuilt under the same plan, so an inner
       // revision that survives is preserved verbatim rather than resolved on its author's
@@ -712,19 +718,7 @@ function rebuildNode(node: OoxmlNode, plan: RebuildPlan): OoxmlNode[] {
         node.children.filter((child) => preservedRevisionProperty(restoring.localName, child)),
         plan
       );
-      let base = recorded.filter((child) => !preservedRevisionProperty(restoring.localName, child));
-      if (restoring.localName === 'sectPrChange')
-        base = restoredSectionProperties(
-          node.children.filter(
-            (child) =>
-              child.id !== restoring.id && !preservedRevisionProperty(restoring.localName, child)
-          ),
-          base
-        );
-      const children =
-        restoring.localName === 'rPrChange' || restoring.localName === 'sectPrChange'
-          ? [...preserved, ...base]
-          : [...base, ...preserved];
+      const children = rejectedPropertyChildren(node, restoring, recorded, preserved);
       return [{ ...node, children } as OoxmlElement];
     }
   }

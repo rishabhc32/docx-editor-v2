@@ -57,8 +57,8 @@ export interface OrderedKindPolicy {
    */
   readonly text: boolean;
   /**
-   * The edit sets properties: it is inside another person's suggestion also on units that
-   * person struck (Word nests the record inside the deletion).
+   * The edit sets properties: it is judged once applied, inside another person's insertion or
+   * deletion only where it wrote a format record in a run of theirs (`appliedNested`).
    */
   readonly properties: boolean;
   /**

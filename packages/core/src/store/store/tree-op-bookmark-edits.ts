@@ -7,6 +7,9 @@
 //   - typed at a bookmark's end, the text stays outside it;
 //   - typed at a point bookmark, the text follows the point.
 //
+// A marker stays in the container that holds it (a link, a content control's content): text
+// that lands outside that container, before it, leaves the marker where it is.
+//
 // The insertion path appends to the run before the offset, which puts the text in front of the
 // markers. So the markers that sat at the offset are moved back to it afterwards.
 //
@@ -25,8 +28,9 @@
 
 import { findNode, insertChildren, removeNode, type EditOptions } from '../package/ooxml-edit.ts';
 import { WML_NAMESPACE_URI, type OoxmlNode, type OoxmlPart } from '../package/ooxml-tree.ts';
-import { MAX_INLINE_CONTAINER_DEPTH } from '../package/ooxml-shared.ts';
+import { isContentRevisionKind, MAX_INLINE_CONTAINER_DEPTH } from '../package/ooxml-shared.ts';
 import { markerSiteAt } from './tree-op-comments.ts';
+import { parentOf } from './tree-op-nodes.ts';
 import { paragraphOffsetIndex } from './tree-op-segments.ts';
 import type { TreeDocOp, TreeOpResult } from './tree-op-types.ts';
 
@@ -81,7 +85,24 @@ function touchesBookmarks(part: OoxmlPart, paragraphId: string): boolean {
   return !!paragraph && paragraph.kind === 'paragraph' && holdsBookmarkMarker(paragraph, 0);
 }
 
-/** Move the markers that sat at `offset` back in front of text inserted there. */
+/**
+ * The container that holds a marker: its nearest ancestor that is no revision wrapper (a
+ * tracked insertion or deletion is no place of its own).
+ */
+function holderOf(part: OoxmlPart, nodeId: string): string | undefined {
+  let parent = parentOf(part, nodeId);
+  for (let depth = 0; parent && isContentRevisionKind(parent.kind); depth += 1) {
+    if (depth >= MAX_INLINE_CONTAINER_DEPTH) return undefined;
+    parent = parentOf(part, parent.id);
+  }
+
+  return parent?.id;
+}
+
+/**
+ * Move the markers that sat at `offset` back in front of text inserted there, each inside the
+ * container that holds it. Text that landed before that container leaves the marker in place.
+ */
 function keepMarkersBeforeInsertion(
   before: OoxmlPart,
   result: TreeOpResult,
@@ -102,20 +123,33 @@ function keepMarkersBeforeInsertion(
     return now !== undefined && now !== offset;
   });
   if (moved.length === 0) return result;
-  let part = result.part;
+  const holders = new Map<string, ParagraphMarker[]>();
   for (const marker of moved) {
-    const removed = removeNode(part, marker.node.id, options);
-    if (!removed.ok) return result;
-    part = removed.part;
+    const holder = holderOf(result.part, marker.node.id);
+    if (holder === undefined) return result;
+    const held = holders.get(holder);
+    if (held) held.push(marker);
+    else holders.set(holder, [marker]);
   }
-  const paragraph = findNode(part, paragraphId);
-  if (!paragraph || paragraph.kind !== 'paragraph') return result;
-  const site = markerSiteAt(part, paragraph, offset, options);
-  if (!site.ok) return result;
-  const nodes = moved.map((marker) => findNode(before, marker.node.id) ?? marker.node);
-  const inserted = insertChildren(site.part, site.containerId, site.index, nodes, options);
-  if (!inserted.ok) return result;
-  return { ok: true, part: inserted.part, effect: result.effect };
+
+  let part = result.part;
+  for (const [holder, markers] of holders) {
+    let trial = part;
+    for (const marker of markers) {
+      const removed = removeNode(trial, marker.node.id, options);
+      if (!removed.ok) return result;
+      trial = removed.part;
+    }
+    const paragraph = findNode(trial, paragraphId);
+    if (!paragraph || paragraph.kind !== 'paragraph') return result;
+    const site = markerSiteAt(trial, paragraph, offset, options, holder);
+    if (!site.ok) continue;
+    const nodes = markers.map((marker) => findNode(before, marker.node.id) ?? marker.node);
+    const inserted = insertChildren(site.part, site.containerId, site.index, nodes, options);
+    if (!inserted.ok) return result;
+    part = inserted.part;
+  }
+  return { ok: true, part, effect: result.effect };
 }
 
 /** Remove the bookmarks an untracked deletion of `start`..`end` encloses. */

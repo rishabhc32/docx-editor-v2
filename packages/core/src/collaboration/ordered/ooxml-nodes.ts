@@ -61,12 +61,9 @@ export function renamed(
   return { ...element, kind, localName } as OoxmlElement;
 }
 
-/** An element with only the children `keep` selects: the shell of a container or a run. */
-export function shellOf(
-  element: OoxmlElement,
-  keep: (child: OoxmlNode) => boolean = () => false
-): OoxmlElement {
-  return withChildren(element, element.children.filter(keep));
+/** An element with no children: the shell of a container or a run. */
+export function shellOf(element: OoxmlElement): OoxmlElement {
+  return withChildren(element, []);
 }
 
 /** The first child that is the element `w:<name>`. */
@@ -108,6 +105,31 @@ export function eachElement(root: OoxmlNode, visit: (element: OoxmlElement) => v
     visit(node);
     for (const child of node.children) if (child.kind !== 'textValue') stack.push(child);
   }
+}
+
+/** Field begins less field ends in a node. */
+export function fieldCharBalance(node: OoxmlNode, depth = 0): number {
+  if (node.kind === 'textValue' || depth > 8) {
+    return 0;
+  }
+
+  if (node.localName === 'fldChar') {
+    switch (node.attributes.find((a) => a.localName === 'fldCharType')?.value) {
+      case 'begin':
+        return 1;
+      case 'end':
+        return -1;
+      default:
+        return 0;
+    }
+  }
+
+  let balance = 0;
+  for (const child of node.children) {
+    balance += fieldCharBalance(child, depth + 1);
+  }
+
+  return balance;
 }
 
 /** A new `w:<localName>` attribute. */

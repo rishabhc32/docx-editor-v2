@@ -1,15 +1,23 @@
 // A party's edit that puts content in a control in place of its shown prompt, while another
-// person's pending suggestion is on that prompt.
+// person's pending suggestion is on that prompt, or another person's comment starts or ends
+// inside it.
 //
 // Content in a control replaces its prompt: Word drops the prompt's runs, and the engine empties
 // them (`clearPlaceholder`), with any revision on them. The save keeps the prompt's words only,
 // so another person's pending suggestion on the prompt would not survive a save, and the room's
-// rule finds it gone. The suggestions-only policy refuses such an edit as `nested`.
+// rule finds it gone. A comment's markers stay beside the content, so a reject would leave that
+// comment covering other words. The suggestions-only policy refuses such an edit as `nested`.
 
 import { ComposeContext } from '../compose/context.ts';
-import { ownItems, promptControlOf, showsPrompt } from '../compose/paragraph.ts';
-import { isHidden, pendingByOther } from '../model/document.ts';
-import type { OrderedMaker } from '../model/person.ts';
+import {
+  ownItems,
+  promptControlsAround,
+  replacedPromptOf,
+  showsPrompt,
+} from '../compose/paragraph.ts';
+import { commentMarkerOf } from '../model/comments.ts';
+import { isHidden, isPending, pendingByOther } from '../model/document.ts';
+import { sameMaker, type OrderedMaker } from '../model/person.ts';
 import {
   isUnit,
   type OrderedDocument,
@@ -26,12 +34,21 @@ type PromptPlace = 'edge' | 'inside' | 'block-edge' | 'block';
 /** Kinds that fill the control they name, in place of its prompt. */
 const FILLS: ReadonlySet<OrderedEditChange['kind']> = new Set(['control-value', 'building-block']);
 
-/** Kinds whose content goes into a control at its prompt's edge: typed text (`promptSite`). */
-const TYPES_AT_EDGE: ReadonlySet<OrderedEditChange['kind']> = new Set([
-  'insert',
-  'move',
-  'insert-note',
-]);
+/** Kinds whose content is typed text. */
+const TYPED: ReadonlySet<OrderedEditChange['kind']> = new Set(['insert', 'move', 'insert-note']);
+
+/**
+ * Whether the change's content is typed text, which goes in through a prompt's edge too
+ * (placement rule 7, `promptSite`): words, a move's words, a note's reference, a paste of one
+ * paragraph.
+ */
+function isTyped(change: OrderedEditChange): boolean {
+  if (change.kind === 'insert-fragment') {
+    return change.blocks.length === 1 && change.blocks[0]?.e === 'w:p' && change.whole !== true;
+  }
+
+  return TYPED.has(change.kind);
+}
 
 /**
  * The unit next to a caret in its paragraph, as a view reads it: past container edges, markers
@@ -51,27 +68,58 @@ function unitBeside(
   return null;
 }
 
-/** The control whose shown prompt a caret is at, and where. */
+/**
+ * The control whose shown prompt a caret is at, and where, as the edit places `typed` content
+ * or other content there.
+ */
 function promptAt(
   ctx: ComposeContext,
   story: OrderedStory,
-  caret: OrderedCaret
+  caret: OrderedCaret,
+  typed: boolean
 ): { readonly control: OrderedItem; readonly place: PromptPlace } | null {
   // Inside an item, both are that item (`before` is `at` then)
   const before = unitBeside(ctx.doc, story, caret.before, 'prev');
   const after = unitBeside(ctx.doc, story, caret.at, 'next');
-  const next = after ? promptControlOf(story, after) : null;
-  const previous = before ? promptControlOf(story, before) : null;
+  let control: OrderedItem | null;
+  let both: boolean;
+  if (typed) {
+    // Typed text replaces the outermost shown prompt, at the unit after the caret first
+    // (`promptSite`)
+    const next = after ? replacedPromptOf(ctx, after) : null;
+    const previous = before ? replacedPromptOf(ctx, before) : null;
+    control = next ?? previous;
+    both = next === previous;
+  } else {
+    // Other content goes in the innermost control that holds both sides, and at a control's
+    // edge beside it (`siteAt`)
+    const previous = before ? [...promptControlsAround(story, before)] : [];
+    const next = after ? [...promptControlsAround(story, after)] : [];
+    const common = next.find((open) => previous.includes(open));
+    const near = common ?? next[0] ?? previous[0];
+    control = near && showsPrompt(ctx, near) ? near : null;
+    both = common !== undefined;
+  }
 
-  // Typed text goes into the control at the unit after the caret first (`promptSite`)
-  const control = next ?? previous;
-  if (!control || !showsPrompt(ctx, control)) {
+  if (!control) {
     return null;
   }
 
-  const both = next === previous;
   if (control.token === 'sdtBlock') return { control, place: both ? 'block' : 'block-edge' };
   return { control, place: both ? 'inside' : 'edge' };
+}
+
+/**
+ * Whether a caret is at a shown prompt: there the edits place their items by the prompt's rules,
+ * not at the caret (`promptSite`, `promptBreakSite`), so the room judges where they land once
+ * applied.
+ */
+export function atShownPrompt(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  caret: OrderedCaret
+): boolean {
+  return promptAt(new ComposeContext(doc, story, {}), story, caret, true) !== null;
 }
 
 /**
@@ -82,20 +130,32 @@ function promptAt(
  *    item goes in the control; not a table (it goes beside the paragraph), and not Enter, which
  *    the engine refuses inside an inline prompt. Enter removes a block prompt anywhere in its
  *    paragraph, its edges too, as Word's Return replaces the selected prompt (policy 4);
- *  - at an inline prompt's edge only typed text goes in (placement rule 7, `promptSite`): words,
- *    a move's words, a note's reference, a paste of one paragraph. An object, a tab, a break or
- *    a table goes beside the control.
+ *  - at an inline prompt's edge only typed text goes in (`isTyped`). An object, a tab, a break
+ *    or a table goes beside the control.
  */
 function fillsAt(change: OrderedEditChange, place: PromptPlace): boolean {
   if (change.kind === 'insert-table') return false;
   if (change.kind === 'split') return place === 'block' || place === 'block-edge';
-  if (place !== 'edge') return true;
-  if (change.kind === 'insert-fragment')
-    return change.blocks.length === 1 && change.blocks[0]?.e === 'w:p' && change.whole !== true;
-  return TYPES_AT_EDGE.has(change.kind);
+  return place !== 'edge' || isTyped(change);
 }
 
-/** Whether a pending suggestion of someone other than `maker` is on a control's prompt. */
+/** Whether an item is the start or the end of a comment's range by someone other than `maker`. */
+function othersRangeMarker(doc: OrderedDocument, maker: OrderedMaker, item: OrderedItem): boolean {
+  const found = commentMarkerOf(item.node);
+  const comment = found === null ? undefined : doc.comments.get(found.id);
+  return (
+    found?.marker !== 'reference' &&
+    comment !== undefined &&
+    !sameMaker({ author: comment.author, person: comment.person }, maker)
+  );
+}
+
+/**
+ * Whether a pending suggestion of someone other than `maker` is on a control's prompt, or
+ * another person's comment starts or ends between two of its units. Content in the prompt's
+ * place keeps the comment's markers at its edge (`valueContent`), so the prompt shown again
+ * after a reject would leave that comment covering other words.
+ */
 function othersOnPrompt(
   doc: OrderedDocument,
   maker: OrderedMaker,
@@ -103,20 +163,69 @@ function othersOnPrompt(
   control: OrderedItem
 ): boolean {
   const others = (id: string | null) => pendingByOther(doc, id, maker);
+  let unitBefore = false;
+  let markerAfterUnit = false;
   for (const item of ownItems(itemsInside(story, control), control)) {
+    if (unitBefore && othersRangeMarker(doc, maker, item)) {
+      markerAfterUnit = true;
+    }
+
     // A unit gone for good shows nowhere, and the save drops it with its records
     if (item.prompt !== true || item.gone) continue;
     if (others(item.by) || item.dels.some(others)) return true;
     if (item.fmts.some((f) => others(f.suggestion))) return true;
     if (item.props.some((p) => others(p.suggestion))) return true;
+    if (isUnit(item)) {
+      if (markerAfterUnit) return true;
+      unitBefore = true;
+    }
   }
 
   return false;
 }
 
+/** The controls whose shown prompt the edit fills with content, as the edits place it. */
+function filledPrompts(
+  doc: OrderedDocument,
+  change: OrderedEditChange,
+  touched: OrderedTouched
+): OrderedItem[] {
+  const story = touched.story;
+  if (story === null) {
+    return [];
+  }
+
+  const ctx = new ComposeContext(doc, story, {});
+  const out: OrderedItem[] = [];
+  if (FILLS.has(change.kind)) {
+    for (const item of touched.items) {
+      if (item.kind === 'open' && item.prompt === true && showsPrompt(ctx, item)) {
+        out.push(item);
+      }
+    }
+  }
+
+  const typed = isTyped(change);
+  for (const caret of touched.carets) {
+    let found = promptAt(ctx, story, caret, typed);
+
+    // Paragraphs pasted inside an inline control land there as one line (`insideBlocks`)
+    if (!typed && change.kind === 'insert-fragment' && found?.place === 'inside') {
+      found = promptAt(ctx, story, caret, true);
+    }
+
+    if (found && fillsAt(change, found.place)) {
+      out.push(found.control);
+    }
+  }
+
+  return out;
+}
+
 /**
  * Whether a party's edit puts content in a control in place of its shown prompt while another
- * person's pending suggestion is on that prompt: the save would lose that suggestion.
+ * person's pending suggestion or comment marker is in that prompt (`othersOnPrompt`): the save
+ * would lose that suggestion, or a reject would move that comment.
  */
 export function fillsOthersPrompt(
   doc: OrderedDocument,
@@ -125,24 +234,41 @@ export function fillsOthersPrompt(
   touched: OrderedTouched
 ): boolean {
   const story = touched.story;
+  return (
+    story !== null &&
+    filledPrompts(doc, change, touched).some((control) =>
+      othersOnPrompt(doc, maker, story, control)
+    )
+  );
+}
+
+/**
+ * Whether an edit, by anyone, puts content in a control in place of its shown prompt while a
+ * unit of that prompt is part of a pending move. The glossary that keeps the prompt is a
+ * document of its own (ECMA-376 Part 1, 17.12), and a move's halves pair by their range's name
+ * in one document (17.13.5.21 to 17.13.5.24), so the prompt cannot take that half with it: the
+ * engine refuses the edit (`replacedContentOf`), and deciding the move first lets it in.
+ */
+export function fillsMovedPrompt(
+  doc: OrderedDocument,
+  change: OrderedEditChange,
+  touched: OrderedTouched
+): boolean {
+  const story = touched.story;
   if (story === null) {
     return false;
   }
 
-  const ctx = new ComposeContext(doc, story, {});
-  if (FILLS.has(change.kind)) {
-    for (const item of touched.items) {
-      const showsOwnPrompt = item.kind === 'open' && item.prompt === true && showsPrompt(ctx, item);
-      if (showsOwnPrompt && othersOnPrompt(doc, maker, story, item)) {
+  const pending = (id: string | null) => isPending(doc, id);
+  for (const control of filledPrompts(doc, change, touched)) {
+    for (const item of ownItems(itemsInside(story, control), control)) {
+      if (
+        item.prompt === true &&
+        item.move !== null &&
+        (pending(item.by) || item.dels.some(pending))
+      ) {
         return true;
       }
-    }
-  }
-
-  for (const caret of touched.carets) {
-    const found = promptAt(ctx, story, caret);
-    if (found && fillsAt(change, found.place) && othersOnPrompt(doc, maker, story, found.control)) {
-      return true;
     }
   }
 

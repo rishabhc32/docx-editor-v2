@@ -23,7 +23,7 @@ import {
   act,
   alone,
   converged,
-  roomFile,
+  exportedRoom,
   sameAsAlone,
   select,
   storyAsRead,
@@ -100,7 +100,7 @@ describe('bookmarks (direct edits only: Word has no revision for a bookmark)', (
     const step = add('Head', 0, 4, 7);
     const { room } = await sameAsAlone(MARKED_HEADER, 'edit', [step]);
     const editorAlone = await alone(MARKED_HEADER, 'Ana', 'edit', step);
-    const saved = roomFile(room.room.document, MARKED_HEADER);
+    const saved = exportedRoom(room, MARKED_HEADER);
     expect(storyAsRead(saved, HEADER_PART)).toBe(storyAsRead(editorAlone, HEADER_PART));
     expect(storyAsRead(saved, HEADER_PART)).not.toContain('bookmarkStart');
   });
@@ -114,7 +114,7 @@ describe('bookmarks (direct edits only: Word has no revision for a bookmark)', (
   test("the organiser's undo and redo of bookmarks are exact", async () => {
     const room = localRoom(MARKED);
     const olive = await join(room, 'Olive', { mode: 'edit', login: ORGANISER, wordFile: MARKED });
-    const story = () => storyAsRead(roomFile(room.room.document, MARKED));
+    const story = () => storyAsRead(exportedRoom(room, MARKED));
     const original = story();
     await act(olive, add('Fee', 1, 0, 3));
     const moved = story();
@@ -133,7 +133,7 @@ describe('bookmarks (direct edits only: Word has no revision for a bookmark)', (
   test("the party rules: a party's bookmark is refused as a package change", async () => {
     const room = localRoom(MARKED, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana', { wordFile: MARKED });
-    const original = storyAsRead(roomFile(room.room.document, MARKED));
+    const original = storyAsRead(exportedRoom(room, MARKED));
     await act(ana, add('Terms', 0, 4, 7));
     await act(ana, remove('Fee'));
     expect(ana.refusals.map((r) => `${r.code}:${r.reason}`)).toEqual([
@@ -141,7 +141,7 @@ describe('bookmarks (direct edits only: Word has no revision for a bookmark)', (
       'ordered-refused:package',
     ]);
     expect(sameAsRoom(ana, room)).toBe(true);
-    expect(storyAsRead(roomFile(room.room.document, MARKED))).toBe(original);
+    expect(storyAsRead(exportedRoom(room, MARKED))).toBe(original);
   });
 
   test('the organiser removes a bookmark while a party types inside it', async () => {
@@ -153,7 +153,7 @@ describe('bookmarks (direct edits only: Word has no revision for a bookmark)', (
     olive.editor.exec({ type: 'deleteBookmark', name: 'Fee' });
     await settle();
     converged(room, [ana, olive]);
-    const story = storyAsRead(roomFile(room.room.document, MARKED));
+    const story = storyAsRead(exportedRoom(room, MARKED));
     expect(story).toContain('X');
     expect(story).not.toContain('w:name="Fee"');
   });
@@ -206,7 +206,7 @@ async function tocSameAsAlone(steps: readonly Act[]) {
   const editorAlone = await alone(HEADINGS, 'Olive', 'edit', (editor) => {
     for (const step of steps) step(editor);
   });
-  const saved = roomFile(room.room.document, HEADINGS);
+  const saved = exportedRoom(room, HEADINGS);
   expect(tocAsRead(saved)).toBe(tocAsRead(editorAlone));
   return { room, olive, ana, saved };
 }
@@ -277,7 +277,7 @@ describe('a table of contents (direct edits only: the engine has no tracked form
   test("the organiser's undo of a refresh shows the old rows, and undo of the insert none", async () => {
     const room = localRoom(HEADINGS);
     const olive = await join(room, 'Olive', { mode: 'edit', login: ORGANISER, wordFile: HEADINGS });
-    const story = () => tocAsRead(roomFile(room.room.document, HEADINGS));
+    const story = () => tocAsRead(exportedRoom(room, HEADINGS));
     /** Undo until the story is `target`, in at most `steps` presses. */
     const undoTo = async (target: string, steps: number) => {
       for (let k = 0; k < steps && story() !== target; k += 1)
@@ -306,7 +306,7 @@ describe('a table of contents (direct edits only: the engine has no tracked form
     const file = docx(EMPTY_TOC + [...'ABCDEFGH'].map(heading).join('') + lines + heading('Last'));
     const room = localRoom(file);
     const olive = await join(room, 'Olive', { mode: 'edit', login: ORGANISER, wordFile: file });
-    const story = () => tocAsRead(roomFile(room.room.document, file));
+    const story = () => tocAsRead(exportedRoom(room, file));
     const original = story();
     expect(await act(olive, refresh('entire'))).toMatchObject({ ok: true });
     const refreshed = story();
@@ -347,7 +347,7 @@ describe('a table of contents (direct edits only: the engine has no tracked form
       const editorAlone = await alone(WORD_TOC, 'Olive', 'edit', (editor) => {
         for (const step of steps) step(editor);
       });
-      const saved = tocAsRead(roomFile(room.room.document, WORD_TOC));
+      const saved = tocAsRead(exportedRoom(room, WORD_TOC));
       expect(saved).toBe(tocAsRead(editorAlone));
       expect(saved).toMatch(shows);
     }
@@ -356,11 +356,11 @@ describe('a table of contents (direct edits only: the engine has no tracked form
   test("the party rules: a party's table of contents is refused as a text change", async () => {
     const room = localRoom(HEADINGS, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana', { wordFile: HEADINGS });
-    const original = tocAsRead(roomFile(room.room.document, HEADINGS));
+    const original = tocAsRead(exportedRoom(room, HEADINGS));
     await act(ana, insertToc);
     expect(ana.refusals.map((r) => `${r.code}:${r.reason}`)).toContain('ordered-refused:text');
     expect(sameAsRoom(ana, room)).toBe(true);
-    expect(tocAsRead(roomFile(room.room.document, HEADINGS))).toBe(original);
+    expect(tocAsRead(exportedRoom(room, HEADINGS))).toBe(original);
   });
 
   test('two organisers refresh it at the same time: the copies converge', async () => {
@@ -373,7 +373,7 @@ describe('a table of contents (direct edits only: the engine has no tracked form
     oscar.editor.exec({ type: 'refreshToc', mode: 'entire' });
     await settle();
     converged(room, [olive, oscar]);
-    expect(tocAsRead(roomFile(room.room.document, HEADINGS))).toContain('New Terms');
+    expect(tocAsRead(exportedRoom(room, HEADINGS))).toContain('New Terms');
   });
 
   test('a saved file reopens in a new room, where a refresh still works', async () => {
@@ -384,13 +384,13 @@ describe('a table of contents (direct edits only: the engine has no tracked form
       wordFile: HEADINGS,
     });
     await act(olive, insertToc);
-    const bytes = writeOoxmlPackage(roomFile(first.room.document, HEADINGS));
+    const bytes = writeOoxmlPackage(exportedRoom(first, HEADINGS));
     const second = localRoom(bytes);
     const again = await join(second, 'Olive', { mode: 'edit', login: ORGANISER, wordFile: bytes });
     await act(again, (e) => (select(e, 4, 0), e.surface?.insertPlainText('New ')));
     expect(await act(again, refresh('entire'))).toMatchObject({ ok: true });
     converged(second, [again]);
-    expect(tocAsRead(roomFile(second.room.document, bytes))).toContain('New Terms');
+    expect(tocAsRead(exportedRoom(second, bytes))).toContain('New Terms');
   });
 });
 
@@ -442,10 +442,10 @@ describe('a table of contents with no field', () => {
       wordFile: PASTED_TOC,
     });
     const ana = await join(room, 'Ana', { wordFile: PASTED_TOC });
-    const original = storyAsRead(roomFile(room.room.document, PASTED_TOC));
+    const original = storyAsRead(exportedRoom(room, PASTED_TOC));
     for (const person of [olive, ana]) await refusedInRows(person);
     converged(room, [olive, ana]);
-    expect(storyAsRead(roomFile(room.room.document, PASTED_TOC))).toBe(original);
+    expect(storyAsRead(exportedRoom(room, PASTED_TOC))).toBe(original);
     // The paragraph after the control takes each person's next key, a direct edit and a suggestion
     for (const person of [olive, ana]) {
       select(person.editor, 2, 0);
@@ -454,11 +454,11 @@ describe('a table of contents with no field', () => {
       ).toEqual({ ok: true, changed: true });
     }
     converged(room, [olive, ana]);
-    const story = storyAsRead(roomFile(room.room.document, PASTED_TOC));
+    const story = storyAsRead(exportedRoom(room, PASTED_TOC));
     expect(story).toContain('Olive: ');
     expect(story).toContain('Ana: ');
     // The saved file reopens in a new room, where the rows are still refused
-    const bytes = writeOoxmlPackage(roomFile(room.room.document, PASTED_TOC));
+    const bytes = writeOoxmlPackage(exportedRoom(room, PASTED_TOC));
     const again = localRoom(bytes);
     const oscar = await join(again, 'Oscar', { mode: 'edit', login: ORGANISER, wordFile: bytes });
     await refusedInRows(oscar);

@@ -23,6 +23,7 @@ import { reviewModule } from '../../../../pro/src/index.ts';
 import { DocxEditor } from '../../browser.ts';
 import type { RequestContext } from '../request-context.ts';
 import { docx, p } from './support/docx.ts';
+import { firstRoomFile } from './support/ordered-room.ts';
 
 const cell = (text: string) => `<w:tc>${p(text)}</w:tc>`;
 const run = (text: string) => `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`;
@@ -33,6 +34,7 @@ const FILE = docx(
     `<w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr>${cell('Fee')}${cell('Rate')}</w:tr></w:tbl>` +
     p('Signed here.')
 );
+const FIRST = firstRoomFile(FILE);
 
 type Script = (context: RequestContext) => Promise<void>;
 
@@ -112,7 +114,7 @@ async function bodyOf(editor: DocxEditorInstance): Promise<string> {
 }
 
 async function orderedRoom() {
-  const room = new OrderedLocalRoom({ room: 'room-1', wordFile: FILE, file: 1, code: 'test' });
+  const room = new OrderedLocalRoom({ room: 'room-1', ...(await FIRST), file: 1, code: 'test' });
   const join = async (name: string, organiser: boolean) => {
     const person = { id: name.toLowerCase(), name, org: '' };
     const login = {
@@ -127,7 +129,8 @@ async function orderedRoom() {
       room: 'room-1',
       code: 'test',
       identity: { actorId: name.toLowerCase(), name },
-      wordFile: async () => FILE,
+      roomFile: async () => (await FIRST).roomFile,
+      wordBase: async () => (await FIRST).wordBase,
       upload: room.uploader(login),
       schedule: null,
     });

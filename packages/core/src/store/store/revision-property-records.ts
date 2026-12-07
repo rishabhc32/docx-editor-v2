@@ -133,6 +133,35 @@ export function restoredSectionProperties(
   );
 }
 
+/**
+ * A property container's children once its change record `restoring` is rejected: what the
+ * record holds (`recorded`), beside `preserved`, the live marks a record never holds
+ * (`preservedRevisionProperty`). A section keeps the fields its record leaves out.
+ */
+export function rejectedPropertyChildren(
+  container: OoxmlNode,
+  restoring: OoxmlNode,
+  recorded: readonly OoxmlNode[],
+  preserved: readonly OoxmlNode[]
+): OoxmlNode[] {
+  if (container.kind === 'textValue' || restoring.kind === 'textValue') {
+    return [...recorded];
+  }
+
+  const name = restoring.localName;
+  let base = recorded.filter((child) => !preservedRevisionProperty(name, child));
+  if (name === 'sectPrChange') {
+    const current = container.children.filter(
+      (child) => child.id !== restoring.id && !preservedRevisionProperty(name, child)
+    );
+    base = restoredSectionProperties(current, base);
+  }
+
+  return name === 'rPrChange' || name === 'sectPrChange'
+    ? [...preserved, ...base]
+    : [...base, ...preserved];
+}
+
 /** The section fields of type `CT_OnOff` (ECMA-376 Part 1, §17.6). */
 const ON_OFF_FIELDS = new Set(['formProt', 'noEndnote', 'titlePg', 'bidi', 'rtlGutter']);
 

@@ -5,14 +5,18 @@
 // room and each screen shows its list.
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import { createDocxEditor } from '../../../../editor/docx-editor.ts';
 import { readOoxmlPackage } from '../../../../store/package/ooxml-package.ts';
 import { serializeOoxmlPart } from '../../../../store/package/ooxml-tree.ts';
 import { openOrderedWordFile } from '../../client/open.ts';
 import { composeOrderedPart } from '../../compose/compose.ts';
 import { orderedPackageBytes } from '../../compose/package.ts';
+import { orderedReplacedSuggestions } from '../../compose/replaced.ts';
 import { orderedCards } from '../../decide.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import type { OrderedLocalRoom } from '../../client/local-room.ts';
+import type { OrderedDocument } from '../../model/types.ts';
+import { checkpointBytes, folded } from '../fold-check.ts';
 import {
   BODY,
   caretAt,
@@ -24,6 +28,7 @@ import {
   localRoom,
   ORGANISER,
   PARTY,
+  roomMedia,
   settle,
   surface,
   type Person,
@@ -33,6 +38,7 @@ import {
   wordCreatedNewRowHeight,
 } from '../../../../store/__tests__/fixtures/word-created-row-height.ts';
 import { docx, p, t } from '../word-fixtures.ts';
+import { exec } from './format-harness.ts';
 import { reviewTestModule } from './review-module.ts';
 import {
   alone,
@@ -46,6 +52,7 @@ import {
   gridOf,
   MERGED_FILE,
   TABLE_FILE,
+  TITLED_FILE,
   tableCommand,
   tableIdsIn,
   type Surface,
@@ -66,17 +73,26 @@ const cards = (person: Person): string[] =>
 const kinds = (room: OrderedLocalRoom): string[] =>
   room.room.joinSnapshot(0).map((change) => change.kind);
 
-async function seats(file = TABLE_FILE) {
+async function seats(file = TABLE_FILE, mode: 'edit' | 'suggesting' = 'edit') {
   const room = localRoom(file, { policy: suggestionsOnlyPolicy() });
   const ana = await join(room, 'Ana', { wordFile: file, review });
   const olive = await join(room, 'Olive', {
     wordFile: file,
-    mode: 'edit',
+    mode,
     login: ORGANISER,
     review,
   });
   return { room, ana, olive };
 }
+
+/** The revision cards an editor shows, with their authors and kinds. */
+const revisionsOf = (editor: Person['editor']) =>
+  editor.getReviewItems().flatMap((item) => (item.kind === 'revision' ? [item] : []));
+
+/** The key of Ana's new row's card. */
+const rowOf = (editor: Person['editor']): string =>
+  revisionsOf(editor).find((item) => item.author === 'Ana' && item.revisionKind === 'structural')
+    ?.key ?? '';
 
 async function decideAll(person: Person, action: 'accept' | 'reject'): Promise<void> {
   expect(
@@ -130,31 +146,61 @@ describe('columns in an ordered room (task 9.7)', () => {
   });
 
   test("the organiser accepts a party's deleted column beside that party's pending fill", async () => {
-    // Word accepts the cell deletion alone: the fill stays pending, with the width from before
-    // in its record (`/tmp/word-evidence-tables/~$word-fill-coldel-accept.docx`)
+    // Word accepts the cell deletion alone: the grid joins, and the fill stays pending with the
+    // width from before in its record, as Word saves it
+    const fill = { type: 'setCellFill', color: { kind: 'hex', value: 'FFFF00' } };
+    const steps = (s: Surface) => {
+      caretInSurface(s, 'Fee');
+      expect(commandOn(s, fill).ok).toBe(true);
+      caretInSurface(s, 'Rate');
+      expect(commandOn(s, { type: 'deleteColumn' }).ok).toBe(true);
+    };
+    const acceptColumn = (editor: Person['editor']) => {
+      const [column] = revisionsOf(editor).filter((item) => item.revisionKind === 'structural');
+      expect(editor.acceptReviewItem(column!.key)).toEqual({ ok: true, changed: true });
+    };
+    const [accepted, rejected] = ([undefined, 'reject'] as const).map((decide) =>
+      alone({ author: 'Ana', mode: 'suggesting', review, decide }, (s, editor) => {
+        steps(s);
+        acceptColumn(editor);
+      })
+    );
     const { room, ana, olive } = await seats();
-    caretIn(ana, 'Fee');
-    expect(
-      tableCommand(ana, { type: 'setCellFill', color: { kind: 'hex', value: 'FFFF00' } }).ok
-    ).toBe(true);
-    await settle();
-    caretIn(ana, 'Rate');
-    expect(tableCommand(ana, { type: 'deleteColumn' }).ok).toBe(true);
+    steps(surface(ana));
     await settle();
     converged(room, ana, olive);
-    const column = cards(olive).find((key) => key.startsWith('revision-structural-'))!;
-    expect(olive.editor.acceptReviewItem(column)).toEqual({ ok: true, changed: true });
+    const { base } = openOrderedWordFile(TABLE_FILE, { file: 1 });
+    const fold = () => checkpointBytes(room.room.document, base);
+    const pendingFold = await fold();
+    acceptColumn(olive.editor);
     await settle();
     converged(room, ana, olive);
-    expect(gridOf(ana)).toEqual([6000, 3000]);
-    expect(editorTexts(ana)).not.toContain('Rate');
+    expect([...gridOf(ana), ...firstRowWidths(ana)]).toEqual([6000, 3000, 6000, 3000]);
     expect(cards(olive)).toHaveLength(1);
-    const xml = editorXml(olive);
-    expect(xml).toContain('w:fill="FFFF00"');
-    expect(xml.match(/<w:tcPrChange /g)).toHaveLength(2);
+    expect(editorXml(olive)).not.toContain('gridSpan');
+    const old = /<w:tcPrChange [^>]*><w:tcPr><w:tcW w:type="dxa" w:w="3000"\/><\/w:tcPr>/g;
+    expect(editorXml(olive).match(old)).toHaveLength(2);
+    expect(comparedBody(surface(olive).session.part())).toBe(accepted);
+
+    // The fill rejected after: the record's width comes back, as in the editor alone
+    const decidedFold = await fold();
     await decideAll(olive, 'reject');
     converged(room, ana, olive);
-    expect(editorXml(olive)).not.toContain('w:fill="FFFF00"');
+    expect(comparedBody(surface(olive).session.part())).toBe(rejected);
+
+    // The same decisions on the room folded before each
+    for (const [bytes, decide, expected] of [
+      [pendingFold, (p: Person) => acceptColumn(p.editor), accepted],
+      [decidedFold, (p: Person) => decideAll(p, 'reject'), rejected],
+    ] as const) {
+      const copy = localRoom(bytes, { policy: suggestionsOnlyPolicy(), file: 2 });
+      const login = { wordFile: bytes, mode: 'edit', login: ORGANISER, review } as const;
+      const organiser = await join(copy, 'Olive', login);
+      await decide(organiser);
+      await settle();
+      converged(copy, organiser);
+      expect(comparedBody(surface(organiser).session.part())).toBe(expected);
+    }
   });
 
   test('the decisions on the saved file give what they give live', async () => {
@@ -216,32 +262,79 @@ describe('columns in an ordered room (task 9.7)', () => {
     expect(gridOf(olive)).toEqual([3000, 3000, 3000]);
   });
 
-  test('a party deletes a column while another types in it', async () => {
-    const room = localRoom(TABLE_FILE, { policy: suggestionsOnlyPolicy() });
-    const ana = await join(room, 'Ana', { wordFile: TABLE_FILE, review });
-    const held = new HeldTransport(room.transport({ person: testPerson('Ben'), ...PARTY }));
-    const ben = await join(room, 'Ben', { wordFile: TABLE_FILE, transport: held, review });
-    const olive = await join(room, 'Olive', {
-      wordFile: TABLE_FILE,
-      mode: 'edit',
-      login: ORGANISER,
-      review,
+  // A reject of a party's column gives its new cell's width to the cell before it, as the
+  // engine's reject does, from the table before the decision: the cell the column took width
+  // from at the width it lent. The organiser's suggested column took half of the party's cell;
+  // a direct one took its own width
+  const besideNewCell: ['suggesting' | 'edit', number[]][] = [
+    ['suggesting', [2250, 750, 3000, 3000]],
+    ['edit', [3000, 1500, 3000, 3000]],
+  ];
+  for (const [mode, widths] of besideNewCell) {
+    test(`a party's column, then the organiser's ${mode} column beside its new cell`, async () => {
+      const { room, ana, olive } = await seats(TABLE_FILE, mode);
+      caretIn(ana, 'Fee');
+      expect(tableCommand(ana, { type: 'insertColumn', where: 'right' }).ok).toBe(true);
+      await settle();
+      caretIn(olive, '');
+      expect(tableCommand(olive, { type: 'insertColumn', where: 'right' }).ok).toBe(true);
+      await settle();
+      const [anaCard] = cards(olive);
+      expect(olive.editor.rejectReviewItem(anaCard!).ok).toBe(true);
+      await settle();
+      converged(room, ana, olive);
+      expect({ grid: gridOf(olive), row: firstRowWidths(olive) }).toEqual({
+        grid: widths,
+        row: widths,
+      });
     });
-    held.held = true;
+  }
+
+  // The organiser deletes the column a party's new column took width from: the party's cell
+  // gives its width to the cell before it
+  test("a party's column, then the organiser deletes the column it took width from", async () => {
+    const { room, ana, olive } = await seats();
     caretIn(ana, 'Rate');
-    tableCommand(ana, { type: 'deleteColumn' });
-    caretIn(ben, 'Rate', 4);
-    surface(ben).insertPlainText(' per year');
+    expect(tableCommand(ana, { type: 'insertColumn', where: 'right' }).ok).toBe(true);
     await settle();
-    held.held = false;
-    held.release();
+    caretIn(olive, 'Rate');
+    expect(tableCommand(olive, { type: 'deleteColumn' }).ok).toBe(true);
     await settle();
-    converged(room, ana, ben, olive);
-    expect(editorTexts(olive)).toContain('Rate per year');
-    await decideAll(olive, 'accept');
-    converged(room, ana, ben, olive);
-    expect(editorTexts(olive).some((text) => text.startsWith('Rate'))).toBe(false);
-    expect(gridOf(olive)).toEqual([6000, 3000]);
+    await decideAll(olive, 'reject');
+    converged(room, ana, olive);
+    expect({ grid: gridOf(olive), row: firstRowWidths(olive) }).toEqual({
+      grid: [4500, 3000],
+      row: [4500, 3000],
+    });
+  });
+
+  // Ana centres the rate she right-aligned, which takes her first record there; the organiser's
+  // deletion of the column takes the paragraph, so the record shows nowhere: no copy names the
+  // change it replaced, as a fold reads the file
+  test("a party's taken record in a column the organiser deletes", async () => {
+    const { room, ana, olive } = await seats();
+    caretIn(ana, 'Rate');
+    exec(ana.editor, { type: 'setAlignment', align: 'right' });
+    await settle();
+    exec(ana.editor, { type: 'setAlignment', align: 'center' });
+    await settle();
+    const doc = room.room.document;
+    const centre = [...doc.suggestions.values()].at(-1)?.id ?? '';
+    const replaced = (copy: OrderedDocument) =>
+      orderedReplacedSuggestions(copy, centre).map((r) => r.author);
+    expect(replaced(doc)).toEqual(['Ana']);
+    caretIn(olive, 'Rate');
+    expect(tableCommand(olive, { type: 'deleteColumn' }).ok).toBe(true);
+    await settle();
+    converged(room, ana, olive);
+    const { base } = openOrderedWordFile(TABLE_FILE, { file: 1 });
+    const copies = [
+      doc,
+      ana.handle.session.orderedDocument(),
+      olive.handle.session.orderedDocument(),
+      (await folded(doc, base, 2)).document,
+    ];
+    expect(copies.map(replaced)).toEqual([[], [], [], []]);
   });
 
   test('a party takes back their own column: the widths come back', async () => {
@@ -260,6 +353,65 @@ describe('columns in an ordered room (task 9.7)', () => {
     converged(room, ana, olive);
     expect(gridOf(ana)).toEqual([1500, 1500, 3000, 3000]);
   });
+
+  // A party's column, their column made from its new cell, and a later column: the first one
+  // taken back or rejected, then the second one rejected, live and on the saved file, gives what
+  // the editor alone gives: the cell the first one took width from gets back what is left
+  test.each(['taken back', 'rejected'])(
+    "a party's column %s under their column made from its cell, then that one rejected",
+    async (how) => {
+      const column = (text: string, type: string) => (s: Surface) => {
+        caretInSurface(s, text);
+        expect(commandOn(s, { type, where: 'right' }).ok).toBe(true);
+      };
+      const made = [
+        column('Fee', 'insertColumn'),
+        column('', 'insertColumn'),
+        column('Total', 'insertColumn'),
+      ];
+      const reject = (editor: Person['editor']) => {
+        const [card] = revisionsOf(editor);
+        expect(editor.rejectReviewItem(card?.key ?? '').ok).toBe(true);
+      };
+      const { room, ana, olive } = await seats();
+      for (const step of [...made, ...(how === 'taken back' ? [column('', 'deleteColumn')] : [])]) {
+        step(surface(ana));
+        await settle();
+      }
+
+      if (how === 'rejected') {
+        reject(olive.editor);
+        await settle();
+      }
+
+      converged(room, ana, olive);
+      expect(gridOf(olive)).toEqual([2250, 750, 3000, 1500, 1500]);
+      const saved = new Uint8Array(await ana.editor.save());
+      reject(olive.editor);
+      await settle();
+      converged(room, ana, olive);
+      expect(gridOf(olive)).toEqual([3000, 3000, 1500, 1500]);
+      const expected = alone({ author: 'Ana', mode: 'suggesting', review }, (s, editor) => {
+        for (const step of made) {
+          step(s);
+        }
+
+        if (how === 'taken back') {
+          column('', 'deleteColumn')(s);
+        } else {
+          reject(editor);
+        }
+
+        reject(editor);
+      });
+      expect(comparedBody(surface(olive).session.part())).toBe(expected);
+      const reopened = await seats(saved);
+      reject(reopened.olive.editor);
+      await settle();
+      converged(reopened.room, reopened.ana, reopened.olive);
+      expect(comparedBody(surface(reopened.olive).session.part())).toBe(expected);
+    }
+  );
 
   test('a party deletes their own new column: it is withdrawn, with no card live or reopened', async () => {
     // The engine withdraws the author's own pending cells and gives the lent widths back; the
@@ -584,6 +736,94 @@ describe('new tables in an ordered room (task 9.7)', () => {
     ]);
   });
 
+  test("a reject of a new table leaves another person's words in the next paragraph, in its cell", async () => {
+    // Ben's new table after the table, with the paragraph the engine adds between; Ana's words in
+    // that paragraph and her row in his table
+    const room = localRoom(TABLE_FILE, { policy: suggestionsOnlyPolicy() });
+    const ben = await join(room, 'Ben', { wordFile: TABLE_FILE, review });
+    const ana = await join(room, 'Ana', { wordFile: TABLE_FILE, review });
+    const olive = await join(room, 'Olive', { wordFile: TABLE_FILE, login: ORGANISER, review });
+    caretIn(ben, 'Signed here.');
+    expect(surface(ben).insertTable(2, 2)).toBe(true);
+    await settle();
+    caretIn(ana, '');
+    surface(ana).insertPlainText('Ltd');
+    await settle();
+    caretAt(ana, editorTexts(ana).indexOf('Ltd') + 1, 0);
+    expect(tableCommand(ana, { type: 'insertRow', where: 'below' }).ok).toBe(true);
+    await settle();
+    converged(room, ben, ana, olive);
+    const document = new Uint8Array(await olive.editor.save());
+
+    // The editor alone on the same file: Ben's card, then Ana's row, which holds the words now
+    const container = globalThis.document.createElement('div');
+    globalThis.document.body.append(container);
+    const editor = createDocxEditor({ container, document, author: 'Olive', modules: [review] });
+    const ben3 = revisionsOf(editor).filter((item) => item.author === 'Ben');
+    const keys = ben3.map((item) => item.key);
+    const rejectBen = { type: 'resolveAllReviewChanges', action: 'reject', keys } as const;
+    expect(editor.exec(rejectBen).ok).toBe(true);
+    const afterBen = comparedBody(editor.surface!.session.part());
+    expect(editor.rejectReviewItem(rowOf(editor)).ok).toBe(true);
+    const afterRow = comparedBody(editor.surface!.session.part());
+    editor.destroy();
+    container.remove();
+
+    // The room decides each card as the editor alone does
+    const benCard = revisionsOf(olive.editor).find((item) => item.author === 'Ben')!;
+    expect(olive.editor.rejectReviewItem(benCard.key).ok).toBe(true);
+    await settle();
+    converged(room, ben, ana, olive);
+    expect(comparedBody(surface(olive).session.part())).toBe(afterBen);
+    // One card, the row with the words in it, as the host decides it
+    expect(orderedCards(room.room.document).map((card) => card.suggestions.length)).toEqual([2]);
+    expect(cards(olive)).toHaveLength(1);
+    expect(olive.editor.rejectReviewItem(rowOf(olive.editor)).ok).toBe(true);
+    await settle();
+    converged(room, ben, ana, olive);
+    expect(editorTexts(olive)).not.toContain('Ltd');
+    expect(comparedBody(surface(olive).session.part())).toBe(afterRow);
+  });
+
+  test("an undo of a direct table that holds another person's words is refused", async () => {
+    // Her table after the table, with the paragraph the engine adds between, and Ana's words in
+    // it: the undo would leave them in no paragraph, so it has no exact inverse until a decision
+    // takes them away. The decision is final (its own undo is refused); then the table's undo
+    // runs, and its redo shows the table again
+    const { room, ana, olive } = await seats();
+    caretIn(olive, 'Signed here.');
+    expect(surface(olive).insertTable(2, 2)).toBe(true);
+    await settle();
+    caretIn(ana, '');
+    surface(ana).insertPlainText('Ltd');
+    await settle();
+    const before = editorTexts(olive);
+    surface(olive).undo();
+    await settle();
+    expect(olive.refusals.splice(0).map(({ reason, detail }) => ({ reason, detail }))).toEqual([
+      { reason: 'no-inverse', detail: 'others-words' },
+    ]);
+    converged(room, ana, olive);
+    expect(editorTexts(olive)).toEqual(before);
+
+    const words = revisionsOf(olive.editor).find((item) => item.author === 'Ana')!;
+    expect(olive.editor.rejectReviewItem(words.key).ok).toBe(true);
+    await settle();
+    const decided = editorTexts(olive);
+    surface(olive).undo();
+    surface(olive).undo();
+    await settle();
+    expect(olive.refusals.splice(0).map(({ reason, detail }) => ({ reason, detail }))).toEqual([
+      { reason: 'no-inverse', detail: 'decided' },
+    ]);
+    converged(room, ana, olive);
+    expect(editorTexts(olive)).not.toEqual(decided);
+    surface(olive).redo();
+    await settle();
+    converged(room, ana, olive);
+    expect(editorTexts(olive)).toEqual(decided);
+  });
+
   test("a party's new table is Word's form: inserted rows and cell marks, no cell markers", async () => {
     // As Word writes a table it inserts with Track Changes on (a file Word saved:
     // `e2e/fixtures/list-pagination-break.docx`)
@@ -630,7 +870,7 @@ describe('new tables in an ordered room (task 9.7)', () => {
     converged(room, ana, olive);
     const base = readOoxmlPackage(file);
     if (!base.ok) throw new Error('no base');
-    const bytes = orderedPackageBytes(room.room.document, base.package);
+    const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
     const saved = readOoxmlPackage(bytes);
     if (!saved.ok) throw new Error('the saved file does not open');
     const main = saved.package.parts.get(BODY);
@@ -674,14 +914,14 @@ describe('columns in a table with merged cells, as Word makes them (task 9.7)', 
     };
 
   /** The organiser's direct command gives what the editor alone gives, and undo takes it back. */
-  async function directAsAlone(step: (s: Surface) => void): Promise<void> {
-    const { room, ana, olive } = await seats(MERGED_FILE);
+  async function directAsAlone(step: (s: Surface) => void, file = MERGED_FILE): Promise<void> {
+    const { room, ana, olive } = await seats(file);
     const before = editorXml(olive);
     step(surface(olive));
     await settle();
     converged(room, ana, olive);
     expect(comparedBody(surface(olive).session.part())).toBe(
-      alone({ author: 'Olive', mode: 'edit', review, file: MERGED_FILE }, step)
+      alone({ author: 'Olive', mode: 'edit', review, file }, step)
     );
     surface(olive).undo();
     await settle();
@@ -695,6 +935,10 @@ describe('columns in a table with merged cells, as Word makes them (task 9.7)', 
 
   test('the organiser deletes the column under the spanning cell: it goes whole, undone', async () => {
     await directAsAlone(column('5', { type: 'deleteColumn' }));
+  });
+
+  test('the organiser deletes a column under a title row: the emptied row goes, undone', async () => {
+    await directAsAlone(column('100', { type: 'deleteColumn' }), TITLED_FILE);
   });
 
   test("a party's column beside the merged cells: pending, decided, and decided after a reopen", async () => {

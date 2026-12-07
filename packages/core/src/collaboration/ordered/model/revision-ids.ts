@@ -7,7 +7,8 @@ import {
   type OoxmlElement,
 } from '../../../store/package/ooxml-tree.ts';
 import { fnv1a32 } from '../../../store/package/para-id.ts';
-import { attributeOf } from '../ooxml-nodes.ts';
+import { revisionAttributes } from '../../../store/store/tree-op-tracked.ts';
+import { attributeOf, withAttributes } from '../ooxml-nodes.ts';
 import { isHidden, storyOfItem } from './document.ts';
 import type { OrderedDocument, OrderedItem, OrderedStory } from './types.ts';
 
@@ -43,6 +44,15 @@ export const REVISION_ROLE = {
   /** A file's own numbering record in a paragraph's `w:numPr`: `w:numberingChange` or `w:ins`. */
   numbering: 'numbering',
 } as const;
+
+/**
+ * The change records a control's prompt can hold, with the role each is read for: typing into a
+ * prompt fills its control, so only its properties change while it shows.
+ */
+export const PROMPT_RECORD_ROLES: ReadonlyMap<string, string> = new Map([
+  ['rPrChange', REVISION_ROLE.format],
+  ['pPrChange', REVISION_ROLE.paragraphProperties],
+]);
 
 const key = (suggestion: string, role: string) => `${suggestion}/${role}`;
 
@@ -81,6 +91,10 @@ export function revisionIdFor(doc: OrderedDocument, suggestion: string, role: st
   }
 }
 
+/** Whether an attribute names a revision mark: its `w:id`, or a move range's `w:name`. */
+const isMarkName = (a: OoxmlAttribute): boolean =>
+  a.namespaceUri === WML_NAMESPACE_URI && (a.localName === 'id' || a.localName === 'name');
+
 /**
  * Keep a file's revision mark for a suggestion's role: its `w:id`, and its other attributes
  * past the id and a move range's name (the first mark seen wins).
@@ -100,13 +114,7 @@ export function seedRevisionId(
     doc.revisionIds.byRole.set(k, id.value);
     doc.revisionIds.attributesByRole.set(
       k,
-      mark.attributes.filter(
-        (a) =>
-          !(
-            a.namespaceUri === WML_NAMESPACE_URI &&
-            (a.localName === 'id' || a.localName === 'name')
-          )
-      )
+      mark.attributes.filter((a) => !isMarkName(a))
     );
   }
 
@@ -130,13 +138,131 @@ export function adoptRevisionRoles(doc: OrderedDocument, from: string, to: strin
   }
 }
 
-/** The file's own attributes of a suggestion's mark for a role, past its id, if it had one. */
+/**
+ * The file's own attributes of a suggestion's mark for a role, past its id, if it had one and
+ * the suggestion keeps the attribution the load read.
+ */
 export function seededAttributes(
   doc: OrderedDocument,
   suggestion: string,
   role: string
 ): readonly OoxmlAttribute[] | undefined {
+  if (doc.revisionIds.reattributed.has(suggestion)) {
+    return undefined;
+  }
+
   return doc.revisionIds.attributesByRole.get(key(suggestion, role));
+}
+
+/**
+ * A suggestion's revision mark attributes for a role, its `w:id` first: the file's own mark for
+ * that role when it had one, else the author, date and the file's other attributes.
+ */
+export function revisionMarkOf(
+  doc: OrderedDocument,
+  suggestion: string,
+  role: string
+): OoxmlAttribute[] {
+  const id = revisionIdFor(doc, suggestion, role);
+  const [idAttribute] = revisionAttributes(id, { author: '' });
+  const seeded = seededAttributes(doc, suggestion, role);
+  if (idAttribute && seeded) {
+    return [idAttribute, ...seeded];
+  }
+
+  const attribution = doc.suggestions.get(suggestion)?.attribution ?? { author: '', person: null };
+  return [...revisionAttributes(id, attribution), ...(attribution.attributes ?? [])];
+}
+
+/**
+ * A mark the file wrote for a suggestion (a change record, a move range's start, a prompt's
+ * record in the glossary): as the file had it while the suggestion keeps the attribution the
+ * load read; else with its own `w:id` and `w:name`, and the suggestion's author, date and other
+ * attributes.
+ */
+export function fileMark(
+  doc: OrderedDocument,
+  mark: OoxmlElement,
+  suggestion: string
+): OoxmlElement {
+  const attribution = doc.suggestions.get(suggestion)?.attribution;
+  if (attribution === undefined || !doc.revisionIds.reattributed.has(suggestion)) {
+    return mark;
+  }
+
+  const [, ...stamp] = revisionAttributes('', attribution);
+  return withAttributes(mark, [
+    ...mark.attributes.filter(isMarkName),
+    ...stamp,
+    ...(attribution.attributes ?? []),
+  ]);
+}
+
+/**
+ * The suggestion a file's revision mark was read for, by its `w:id`, author and date: the mark a
+ * load kept for one of the suggestion's roles; or, for a prompt's record, the one the room wrote
+ * for its suggestion's role (`revisionIdFor`). Its date is the suggestion's, or the one the load
+ * read when a change gave the suggestion another. Undefined for a mark no load read and the room
+ * did not write.
+ */
+export function suggestionOfRevision(
+  doc: OrderedDocument,
+  revision: OoxmlElement
+): string | undefined {
+  const id = attributeOf(revision, 'id');
+  const made = (suggestion: string) => stampedAs(doc, suggestion, revision);
+  // A role may name a story part, with its slashes; a suggestion id has none
+  for (const [role, kept] of doc.revisionIds.byRole) {
+    const suggestion = role.slice(0, role.indexOf('/'));
+    if (kept === id && made(suggestion)) {
+      return suggestion;
+    }
+  }
+
+  const role = PROMPT_RECORD_ROLES.get(revision.localName);
+  if (role === undefined) {
+    return undefined;
+  }
+
+  for (const suggestion of doc.suggestions.keys()) {
+    if (made(suggestion) && revisionIdFor(doc, suggestion, role) === id) {
+      return suggestion;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Whether a revision mark has the author and date of the suggestion: its own, or the ones the
+ * load read when a change gave the suggestion another.
+ */
+function stampedAs(doc: OrderedDocument, suggestion: string, revision: OoxmlElement): boolean {
+  const author = attributeOf(revision, 'author') ?? '';
+  const date = attributeOf(revision, 'date');
+  return [
+    doc.suggestions.get(suggestion)?.attribution,
+    doc.revisionIds.reattributed.get(suggestion),
+  ].some((a) => a?.author === author && a.date === date);
+}
+
+/**
+ * Whether a prompt's record is `suggestion`'s, as `suggestionOfRevision` reads it, for one known
+ * suggestion and without a scan: the `w:id` of its role, the file's or the room's. Each `w:id`,
+ * author and date names one suggestion.
+ */
+export function isPromptRecordOf(
+  doc: OrderedDocument,
+  suggestion: string,
+  revision: OoxmlElement
+): boolean {
+  const role = PROMPT_RECORD_ROLES.get(revision.localName);
+  const id = attributeOf(revision, 'id');
+  if (role === undefined || id === undefined || !stampedAs(doc, suggestion, revision)) {
+    return false;
+  }
+
+  return revisionIdFor(doc, suggestion, role) === id;
 }
 
 /** A `w:id` the loaded parts hold: minted ids pass over it. */

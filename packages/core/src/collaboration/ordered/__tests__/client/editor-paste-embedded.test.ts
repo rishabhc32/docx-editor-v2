@@ -26,6 +26,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   settle,
   surface,
 } from './editor-harness.ts';
@@ -123,9 +124,7 @@ for (const { kind, name, bytes } of KINDS)
         expect(partNamed(pkg, EMBEDDED[kind].shows)).toEqual(bytes)
       );
       expect(agreesAlone(room, alone, false)).toBe('agrees');
-      checkSaveAndLoad(room.room.document, kind, packageOf(FILE), {
-        blobs: (hash) => room.blob(hash),
-      });
+      checkSaveAndLoad(room.room.document, kind, packageOf(FILE), roomMedia(room));
 
       expect(olive.handle.session.undo()).toBe(true);
       await settle(16);
@@ -153,9 +152,7 @@ for (const { kind, name, bytes } of KINDS)
       expect(editorXml(olive)).toMatch(EMBEDDED[kind].shows);
       savedHolds(room, kind, bytes);
       expect(agreesAlone(room, pastedAlone(flavours, true, 0, 4, review), true)).toBe('agrees');
-      checkSaveAndLoad(room.room.document, kind, packageOf(FILE), {
-        blobs: (hash) => room.blob(hash),
-      });
+      checkSaveAndLoad(room.room.document, kind, packageOf(FILE), roomMedia(room));
 
       const [card] = revisionCards(olive);
       if (card === undefined) throw new Error('no card');

@@ -232,6 +232,79 @@ test('creates a real date-picker control and preserves its type after reopen', a
   }
 });
 
+test('a date-picker control with no format shows a date as an en-US Word does', async () => {
+  const runtime = await serverRuntime(docx(p('Effective date: [Date]')));
+  try {
+    await runtime.run(async (context) => {
+      const range = context.document.body.search('[Date]').getFirst();
+      await context.sync();
+      const control = range.insertContentControl('DatePicker');
+      await context.sync();
+      control.setValue({ kind: 'date', iso: '2026-09-15' });
+      await context.sync();
+      control.load('text');
+      await context.sync();
+      expect(control.text).toBe('9/15/2026');
+    });
+    const xml = await mainXmlOf(runtime);
+    expect(xml).toContain('w:fullDate="2026-09-15T00:00:00Z"');
+    expect(xml).not.toContain('w:dateFormat');
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('a date value takes a full ISO-8601 instant with its offset', async () => {
+  const runtime = await serverRuntime(docx(p('Effective date: [Date]')));
+  try {
+    await runtime.run(async (context) => {
+      const range = context.document.body.search('[Date]').getFirst();
+      await context.sync();
+      const control = range.insertContentControl('DatePicker');
+      await context.sync();
+      control.setValue({ kind: 'date', iso: '2026-09-15T10:30:00+02:00' });
+      await context.sync();
+      control.load('text');
+      await context.sync();
+      expect(control.text).toBe('9/15/2026');
+    });
+    expect(await mainXmlOf(runtime)).toContain('w:fullDate="2026-09-15T10:30:00+02:00"');
+  } finally {
+    runtime.dispose();
+  }
+});
+
+// The engine formats Gregorian dates only: a control in another calendar refuses a date by name,
+// and its text and record stay as they were
+test('a date control in another calendar refuses a date with NotSupported', async () => {
+  const control = (calendar: string) =>
+    `<w:p><w:sdt><w:sdtPr><w:tag w:val="due"/><w:date><w:dateFormat w:val="dd/MM/yyyy"/>` +
+    `${calendar}</w:date></w:sdtPr><w:sdtContent><w:r><w:t>Soon</w:t></w:r></w:sdtContent>` +
+    '</w:sdt></w:p>';
+  for (const [calendar, refused] of [
+    ['<w:calendar w:val="hijri"/>', true],
+    ['<w:calendar w:val="gregorian"/>', false],
+  ] as const) {
+    const runtime = await serverRuntime(docx(control(calendar)));
+    try {
+      await runtime.run(async (context) => {
+        const found = context.document.contentControls.getByTag('due').getFirst();
+        found.setValue({ kind: 'date', iso: '2026-09-15' });
+        if (refused) {
+          await expect(context.sync()).rejects.toMatchObject({ code: 'NotSupported' });
+        } else {
+          await context.sync();
+        }
+      });
+      const xml = await mainXmlOf(runtime);
+      expect(xml.includes('w:fullDate')).toBe(!refused);
+      expect(xml.includes('<w:t>Soon</w:t>')).toBe(refused);
+    } finally {
+      runtime.dispose();
+    }
+  }
+});
+
 test('controls created in one batch each answer their own control', async () => {
   const runtime = await serverRuntime(docx(p('First') + p('Second')));
   try {

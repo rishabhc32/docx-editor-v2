@@ -3,6 +3,7 @@
 // bookmark, a control around rows) is one closed item, kept whole.
 
 import type { OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.ts';
+import { unchangedRecord } from '../../../store/store/revision-table-implicit-height.ts';
 import { REVISION_ROLE } from '../model/revision-ids.ts';
 import {
   BLOCK_TOKENS,
@@ -27,6 +28,7 @@ import {
   checkDepth,
   contentLabels,
   markerLabels,
+  markPrompt,
   NO_LABELS,
   pushClose,
   pushOpen,
@@ -149,11 +151,7 @@ function loadBlockControl(
 
   // A block control showing its prompt: the prompt's units are not content
   if (showsPlaceholder(node)) {
-    state.prompts.add(first - 1);
-    for (let k = first; k < state.items.length; k += 1) {
-      const kind = state.items[k]?.kind;
-      if (kind === 'text' || kind === 'atom') state.prompts.add(k);
-    }
+    markPrompt(state, first, (item) => item.kind === 'text' || item.kind === 'atom');
 
     // A prompt of two or more paragraphs: their marks are the prompt's too, and the paragraphs
     // that hold nothing else go while content replaces it (`change/settle-prompts.ts`)
@@ -248,19 +246,30 @@ function loadTable(state: LoadState, node: OoxmlElement, labels: Labels, depth: 
   checkDepth(state, depth);
 
   // Word's row heights with no row record: one suggestion over the table's and cells' records
+  const changes = wordRowHeights(node).map((change) => ({
+    change,
+    suggestion: state.revisions.suggestionForAll(change.records, REVISION_ROLE.tableProperties),
+  }));
+
+  // The file's form tells the order: a height on its row's own anchor was made before the
+  // table's record, and one that leans on it after (`compose/row-heights.ts`)
+  const tblPr = childNamed(node, 'tblPr');
+  const tableRecord = tblPr && unchangedRecord(tblPr, 'tblPrChange');
+  const recordSeq = tableRecord
+    ? state.revisions.seqOf(
+        state.revisions.suggestionFor(tableRecord, REVISION_ROLE.tableProperties)
+      )
+    : 0;
   const heights = new Map<OoxmlElement, AddedHeight>();
-  for (const change of wordRowHeights(node)) {
-    const suggestion = state.revisions.suggestionForAll(
-      change.records,
-      REVISION_ROLE.tableProperties
-    );
+  for (const { change, suggestion } of changes) {
     for (const [row, trPr] of change.added) {
       // A height on its row's own anchor: the row's `w:tblPrEx` is there for the record alone,
-      // and compose writes it again while the height is pending (`compose/row-heights.ts`)
+      // and compose writes it again while the height is pending
       const tblPrEx = childNamed(row, 'tblPrEx');
       const record = tblPrEx && childNamed(tblPrEx, 'tblPrExChange');
       const own = record && change.records.includes(record) ? { tblPrEx } : {};
-      heights.set(row, { suggestion, trPr, ...own });
+      const seq = own.tblPrEx ? 0 : Math.max(state.revisions.seqOf(suggestion), recordSeq + 1);
+      heights.set(row, { suggestion, trPr, seq, ...own });
     }
   }
 
@@ -286,6 +295,8 @@ function loadTable(state: LoadState, node: OoxmlElement, labels: Labels, depth: 
 interface AddedHeight {
   readonly suggestion: string;
   readonly trPr: OoxmlElement;
+  /** Its place in the room's order beside the table's record. */
+  readonly seq: number;
   /** The row's `w:tblPrEx` that holds the height's own record: left out of the row. */
   readonly tblPrEx?: OoxmlElement;
 }
@@ -307,7 +318,7 @@ function loadRow(
       ((isWml(c, 'trPr') && c !== height?.trPr) || (isWml(c, 'tblPrEx') && c !== height?.tblPrEx)),
     'trPr'
   );
-  const added = height ? [addedHeightRecord(state, height)] : [];
+  const added = height ? [addedHeightRecord(height)] : [];
   const open = pushOpen(state, node, 'tr', shell, rowLabels, [...props, ...added]);
   for (const child of node.children) {
     if (child.kind === 'textValue' || isWml(child, 'trPr') || isWml(child, 'tblPrEx')) continue;
@@ -322,11 +333,11 @@ function loadRow(
  * A height Word added with no row record: the row had no `w:trPr`, and the height shows while
  * its suggestion is pending.
  */
-function addedHeightRecord(state: LoadState, height: AddedHeight): OrderedPropertyRecord {
+function addedHeightRecord(height: AddedHeight): OrderedPropertyRecord {
   return {
     kind: 'element',
     suggestion: height.suggestion,
-    seq: state.revisions.seqOf(height.suggestion),
+    seq: height.seq,
     target: 'trPr',
     // Without the row's own markers, which label the row
     element: withChildren(

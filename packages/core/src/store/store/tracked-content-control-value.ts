@@ -4,14 +4,22 @@
 // one in a `w:ins`, both inside `w:sdtContent`. A checkbox toggle is the same edit over its
 // glyph. `CT_SdtPr` has no change record, so the type's own record of the value (`w:lastValue`,
 // `w:date/@w:fullDate`, `w14:checked`, `w:showingPlcHdr`) moves to the new value untracked,
-// exactly as the untracked write moves it.
+// exactly as the untracked write moves it. Over a prompt, a record the control stores stays
+// (`proposedProperties`): the prompt cannot state it again on a reject.
 
 import {
   contentControlPropertiesOf as contentControlSummaryOf,
   contentControlTextOf,
   contentControlsIn,
+  inlineTextOf,
+  type ContentControlProperties,
 } from '../package/content-control-nodes.ts';
-import { parseContentControlDate, parseIsoDate } from './content-control-dates.ts';
+import {
+  controlDateOf,
+  formatContentControlDate,
+  fullDateOf,
+  parseContentControlDate,
+} from './content-control-dates.ts';
 import {
   createNodeIdAllocator,
   findNode,
@@ -41,6 +49,7 @@ import { equivalentNodes } from './ooxml-node-equality.ts';
 import { applyTreeOp } from './tree-op-apply.ts';
 import { contentControlEffect, editedProperties } from './tree-op-content-controls.ts';
 import {
+  attributeValueOf,
   checkboxPayloadOf,
   contentControlContentOf,
   contentControlPropertiesOf,
@@ -61,12 +70,12 @@ import { resolveRevisionOperation, type RevisionResolveResult } from './tree-op-
 import { paragraphLength, paragraphOffsetIndex } from './tree-op-segments.ts';
 import { applyDeleteTracked } from './tree-op-tracked-delete.ts';
 import { build, copy, revisionAttributes } from './tree-op-tracked.ts';
-import { insideOwnInsertion } from './tree-op-tracked-properties.ts';
+import { insideOwnInsertion, ownedBy } from './tree-op-tracked-properties.ts';
 import type { TreeDocOp, TreeOpResult } from './tree-op-types.ts';
 
 type SetValue = Extract<TreeDocOp, { op: 'setContentControlValue' }>;
 
-/** Bound on the walk over a checkbox's content, which comes from the file. */
+/** Bound on a walk over a control's content, which comes from the file. */
 const MAX_DEPTH = 32;
 
 /** Where a control's value lives: the paragraph whose offsets address it, and its holder. */
@@ -132,7 +141,7 @@ export function trackedValueRefusal(
 }
 
 /** The runs a container shows, history skipped: its own and those inside an insertion. */
-function liveRuns(container: OoxmlElement): readonly OoxmlElement[] {
+export function liveRuns(container: OoxmlElement): readonly OoxmlElement[] {
   return container.children.flatMap((child): OoxmlElement[] => {
     if (child.kind === 'run') return [child];
     if (child.kind === 'revisionInsert' || child.kind === 'revisionMoveTo') {
@@ -284,7 +293,14 @@ export function applyTrackedContentControlValue(
   const inserted = withInsertedValue(struck.part, before.container.id, runs, revision, options);
   if (!inserted) return { ok: false, reason: 'tree-invariant' };
   if (!inserted.ok) return fromEdit(inserted, contentControlEffect(control.id, 'text-local'));
-  return withWrittenProperties(inserted.part, control.id, after, before.paragraph.id, options);
+  return withWrittenProperties(
+    inserted.part,
+    control,
+    after,
+    before.paragraph.id,
+    revision.author,
+    options
+  );
 }
 
 /**
@@ -319,21 +335,26 @@ function withInsertedValue(
 }
 
 /**
- * `part` with the control's properties exactly as the untracked write left them in `after`.
- * Their ids are kept, not copied: the write edits `w:sdtPr` in place, and a collaboration
- * replica addresses its children by those ids. Ids the write minted come from the same lineage
- * as the strike's, so none collides.
+ * `part` with the properties a value `author` proposed in `control` leaves (`proposedProperties`):
+ * as the untracked write left them in `after`. Their ids are kept, not copied: the write edits
+ * `w:sdtPr` in place, and a collaboration replica addresses its children by those ids. Ids the
+ * write minted come from the same lineage as the strike's, so none collides.
  */
 function withWrittenProperties(
   part: OoxmlPart,
-  controlId: string,
+  control: OoxmlElement,
   after: OoxmlElement,
   paragraphId: string,
+  author: string,
   options: EditOptions | undefined
 ): TreeOpResult {
-  const target = findContentControl(part, controlId);
-  const properties = contentControlPropertiesOf(after);
-  if (!target || !properties) return { ok: false, reason: 'tree-invariant' };
+  const target = findContentControl(part, control.id);
+  const written = contentControlPropertiesOf(after);
+  const properties = written ? proposedProperties(control, written, author) : undefined;
+  if (!target || !properties) {
+    return { ok: false, reason: 'tree-invariant' };
+  }
+
   const prior = contentControlPropertiesOf(target);
   const moved = prior
     ? replaceNode(part, prior.id, properties, options)
@@ -382,7 +403,69 @@ export function proposedOverPrompt(
     replaceChildren(written.part, site.container.id, children, options),
     written.effect
   );
-  return proposed.ok ? keepingPrompt(part, control, proposed, options) : proposed;
+  const stored = proposed.ok
+    ? keepingStoredValue(control, proposed, revision.author, options)
+    : proposed;
+  return stored.ok ? keepingPrompt(part, control, stored, options) : stored;
+}
+
+/** The `w:sdtPr` children that hold a list's or a date's value record, by its attribute. */
+const VALUE_RECORDS = [
+  ['dropDownList', 'lastValue'],
+  ['comboBox', 'lastValue'],
+  ['date', 'fullDate'],
+] as const;
+
+/**
+ * The properties a value `author` proposed in `control` leaves: `written`, those of the untracked
+ * write, but with a value record the control stores (`w:lastValue`, `w:fullDate`) as it was where
+ * the words a reject gives back do not read back to it: a prompt, or a date in a format that does
+ * not show all of it. A reject could not read that record back from them, and a file holds one
+ * record only: an accept reads the new one from the words. The author's own pending words are not
+ * among them: the value takes them back.
+ */
+export function proposedProperties(
+  control: OoxmlNode,
+  written: OoxmlElement,
+  author: string
+): OoxmlElement {
+  const stored = contentControlPropertiesOf(control);
+  if (!stored || control.kind === 'textValue' || readsBackRecord(control, author)) {
+    return written;
+  }
+
+  const children = written.children.map((child) => {
+    const record = VALUE_RECORDS.find(([holder]) => isWml(child, holder));
+    if (!record) {
+      return child;
+    }
+
+    const [holder, attribute] = record;
+    const kept = stored.children.find(
+      (node) => isWml(node, holder) && attributeValueOf(node, attribute) !== undefined
+    );
+    return kept ?? child;
+  });
+  return children.every((child, index) => child === written.children[index])
+    ? written
+    : ({ ...written, children } as OoxmlElement);
+}
+
+/** A proposal by `author` over `control`'s prompt with the value record the control stores kept. */
+function keepingStoredValue(
+  control: OoxmlNode,
+  proposed: Extract<TreeOpResult, { readonly ok: true }>,
+  author: string,
+  options: EditOptions | undefined
+): TreeOpResult {
+  const target = findContentControl(proposed.part, control.id);
+  const written = target ? contentControlPropertiesOf(target) : undefined;
+  const kept = written ? proposedProperties(control, written, author) : written;
+  if (!written || !kept || kept === written) {
+    return proposed;
+  }
+
+  return fromEdit(replaceNode(proposed.part, written.id, kept, options), proposed.effect);
 }
 
 /**
@@ -491,7 +574,7 @@ function paragraphsIn(control: OoxmlNode): number {
   return count;
 }
 
-interface RecordEdits {
+export interface RecordEdits {
   checked?: boolean;
   lastValue?: string | null;
   fullDate?: string | null;
@@ -505,43 +588,180 @@ function recordEdits(before: OoxmlElement, after: OoxmlElement): RecordEdits {
     return checkboxPayloadOf(after)?.checked === shown ? {} : { checked: shown };
   }
 
+  // What the decision left as it was keeps its record, but for new words beside a stored record:
+  // the record stayed while they were pending (`proposedProperties`), so an accept reads the new
+  // one from them
+  const prompted = isShowingPlaceholder(after);
   const unchanged =
     contentControlTextOf(after) === contentControlTextOf(before) &&
-    isShowingPlaceholder(after) === isShowingPlaceholder(before);
-  return unchanged ? {} : valueRecordEdits(after);
+    prompted === isShowingPlaceholder(before);
+  if (unchanged && (prompted || !newWordsBesideRecord(before))) {
+    return {};
+  }
+
+  // A prompt shown again clears the record, but for a reject of typing over the prompt: words
+  // that showed, none struck, and did not state the record, which is the file's
+  const shown = contentControlTextOf(before);
+  const typedOver =
+    shown === inlineTextOf(contentControlContentOf(before)?.children ?? [], undefined, true) &&
+    !recordStatesText(before, shown);
+  if (prompted && typedOver) {
+    return {};
+  }
+
+  // Words that state no value keep the record, but one the inserted words it took away stated
+  const stale = recordStatesText(before, wordsOf(before, true));
+  return valueRecordEdits(after, stale);
+}
+
+/**
+ * Whether every word a control shows stands in a pending insertion, beside a value record it
+ * stores: new words that may have left that record (`proposedProperties`).
+ */
+function newWordsBesideRecord(control: OoxmlElement): boolean {
+  return (
+    storesValueRecord(control) &&
+    contentControlTextOf(control) !== '' &&
+    wordsOf(control, false) === ''
+  );
+}
+
+/** The words a control shows in pending insertions (`inserted`), or outside them. */
+function wordsOf(control: OoxmlElement, inserted: boolean): string {
+  return inlineTextOf(contentNodes(contentControlContentOf(control)?.children ?? [], inserted, 0));
+}
+
+/** Whether a list or date control stores a value record (`w:lastValue`, `w:fullDate`). */
+export function storesValueRecord(control: OoxmlElement): boolean {
+  const summary = contentControlSummaryOf(control);
+  return (summary.lastValue ?? summary.date?.fullDate) !== undefined;
+}
+
+/** A control's content nodes in pending insertions (`inserted`) or outside them, paragraphs opened. */
+function contentNodes(nodes: readonly OoxmlNode[], inserted: boolean, depth: number): OoxmlNode[] {
+  return nodes.flatMap((node) => {
+    if (node.kind === 'textValue' || depth > MAX_DEPTH) {
+      return [];
+    }
+
+    if (node.kind === 'revisionInsert') {
+      return inserted ? [node] : [];
+    }
+
+    if (node.kind === 'paragraph') {
+      return contentNodes(node.children, inserted, depth + 1);
+    }
+
+    return inserted ? [] : [node];
+  });
 }
 
 /**
  * The value record a list or date control's content states: `w:lastValue` the value of the item
  * it shows, or a combo box's own text, and `w:fullDate` the date it shows, read back through its
  * format as Word reads it after a decision. A control showing its prompt holds no value. Text
- * that names no item and no date leaves the record as it is.
+ * that names no item and no date leaves the record as it is, but for a `stale` one: words the
+ * decision took away stated it.
  */
-function valueRecordEdits(control: OoxmlElement): RecordEdits {
+export function valueRecordEdits(control: OoxmlElement, stale: boolean): RecordEdits {
   const summary = contentControlSummaryOf(control);
-  const text = contentControlTextOf(control);
-  if (summary.type === 'dropDownList' || summary.type === 'comboBox') {
-    if (summary.showingPlaceholder) {
-      return summary.lastValue === undefined ? {} : { lastValue: null };
-    }
-
-    const item = summary.listItems.find((candidate) => candidate.displayText === text);
-    const value = item?.value ?? (summary.type === 'comboBox' ? text : undefined);
-    return value === undefined || value === summary.lastValue ? {} : { lastValue: value };
+  const list = summary.type === 'dropDownList' || summary.type === 'comboBox';
+  if (!list && summary.type !== 'date') {
+    return {};
   }
 
-  if (summary.type !== 'date') return {};
-  const current = summary.date?.fullDate;
-  if (summary.showingPlaceholder) return current === undefined ? {} : { fullDate: null };
+  const current = list ? summary.lastValue : summary.date?.fullDate;
+  const prompted = summary.showingPlaceholder;
+  const stated = prompted ? undefined : statedValue(summary, contentControlTextOf(control));
+  const next = stated ?? (prompted || stale ? undefined : current);
+  if (next === current) {
+    return {};
+  }
 
-  // A two-digit year stays in the century the record already names.
-  const previous = current === undefined ? null : parseIsoDate(current);
-  const century = previous ? Math.floor(previous.year / 100) * 100 : undefined;
-  const shown = parseContentControlDate(text, summary.date?.dateFormat, century);
-  if (!shown) return {};
-  const year = String(shown.year).padStart(4, '0');
-  const month = String(shown.month).padStart(2, '0');
-  const day = String(shown.day).padStart(2, '0');
-  const fullDate = `${year}-${month}-${day}T00:00:00Z`;
-  return fullDate === current ? {} : { fullDate };
+  return list ? { lastValue: next ?? null } : { fullDate: next ?? null };
+}
+
+/**
+ * The value `text` states in a list or date control: the record when it shows as that text,
+ * else the value it reads back to (`readBack`); undefined when none.
+ */
+function statedValue(summary: ContentControlProperties, text: string): string | undefined {
+  const current = summary.type === 'date' ? summary.date?.fullDate : undefined;
+  const previous = current === undefined ? null : controlDateOf(current);
+  if (previous && formatContentControlDate(previous, summary.date) === text) {
+    return current;
+  }
+
+  return readBack(summary, text);
+}
+
+/**
+ * The value `text` reads back to in a list or date control: the value of the item it shows (a
+ * combo box's own text), or the date it shows through the control's format; undefined when
+ * none. A field the format does not show reads as its first value (`parseContentControlDate`).
+ */
+function readBack(summary: ContentControlProperties, text: string): string | undefined {
+  if (summary.type !== 'date') {
+    const item = summary.listItems.find((candidate) => candidate.displayText === text);
+    return item?.value ?? (summary.type === 'comboBox' ? text : undefined);
+  }
+
+  const current = summary.date?.fullDate;
+  const previous = current === undefined ? null : controlDateOf(current);
+  const shown = parseContentControlDate(text, summary.date, previous);
+  return shown ? fullDateOf(shown) : undefined;
+}
+
+/** `node` without `author`'s own pending insertions, walked to a bounded depth. */
+function withoutOwnInsertions(node: OoxmlElement, author: string, depth: number): OoxmlElement {
+  if (depth > MAX_DEPTH) {
+    return node;
+  }
+
+  const children = node.children.flatMap((child): OoxmlNode[] => {
+    if (child.kind === 'textValue') {
+      return [child];
+    }
+
+    if (child.kind === 'revisionInsert' && ownedBy(child, author)) {
+      return [];
+    }
+
+    return [withoutOwnInsertions(child, author, depth + 1)];
+  });
+  return { ...node, children } as OoxmlElement;
+}
+
+/**
+ * Whether the words a reject of `author`'s value gives back read back to the value record the
+ * control stores, exactly: the words it shows but the author's own pending ones, which the value
+ * takes back.
+ */
+function readsBackRecord(control: OoxmlElement, author: string): boolean {
+  if (isShowingPlaceholder(control)) {
+    return false;
+  }
+
+  const summary = contentControlSummaryOf(control);
+  const list = summary.type === 'dropDownList' || summary.type === 'comboBox';
+  const record = list ? summary.lastValue : summary.date?.fullDate;
+  const date = !list && record !== undefined ? controlDateOf(record) : null;
+  const value = readBack(summary, contentControlTextOf(withoutOwnInsertions(control, author, 0)));
+  return value !== undefined && value === (date ? fullDateOf(date) : record);
+}
+
+/**
+ * Whether a list or date control's value record states what `text` shows: the words that wrote
+ * it. A reject of typing over a prompt keeps a record the words do not state, as the file held
+ * it beside its prompt; a decision that takes other words away clears it, as Word reads it back.
+ */
+export function recordStatesText(control: OoxmlElement, text: string): boolean {
+  const summary = contentControlSummaryOf(control);
+  const list = summary.type === 'dropDownList' || summary.type === 'comboBox';
+  if (!list && summary.type !== 'date') {
+    return false;
+  }
+
+  const value = statedValue(summary, text);
+  return value !== undefined && value === (list ? summary.lastValue : summary.date?.fullDate);
 }

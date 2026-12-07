@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "Text inside another person's pending insertion joined that insertion's card only when one suggestion inserted the whole run between its units. A Word file writes a paste's words and its new paragraph marks with a revision id each, so a room opened from that file read them as two suggestions, and neither joined the card. In the text box of a moved or new object, or in a new cell, the engine decides them with the object's or the cell's insertion, so no card of that room could be accepted or rejected alone. Live, the organiser's Enter or paste right after their own pending words there broke the run and was refused as nested.",
+  "after": "A run of one person's insertions, of one suggestion or several, joins the card of the other person's insertion around it, live and in a room opened from the saved Word file, so the paste stays on that card and the card decides both ways. The organiser's Enter or paste right after their own pending words in another person's insertion joins the same card and is allowed.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. Cards are derived from the document on each read and are not stored, so a log that an earlier build accepted opens with the joined cards. Only the policy verdict of the organiser's suggestion changes, from refused to allowed: a replay applies a log's changes without judging them again, so a log that an earlier build accepted opens as before.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/nested-revision-cards.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/cards.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-nested-revision-cards.test.ts"
+  ],
+  "changeset": "ordered-run-of-insertions-card",
+  "migration": null
+}

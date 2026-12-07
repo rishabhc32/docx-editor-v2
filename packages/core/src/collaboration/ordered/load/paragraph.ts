@@ -1,18 +1,30 @@
 // A paragraph as items. Every unit gets the width the engine's offset index gives it, so a
-// paragraph's shown units read as the engine's model text. Revision markup becomes labels: the
-// same path loads a plain file and a file with tracked changes.
+// paragraph's shown units read as the engine's model text, but for a field one unit cannot hold
+// (`offsetIndexOf`). Revision markup becomes labels: the same path loads a plain file and a file
+// with tracked changes.
 
-import { isInlineRunContainer } from '../../../store/package/ooxml-shared.ts';
+import { atomicFieldSpansOf } from '../../../store/package/field-nodes.ts';
+import {
+  isInlineRunContainer,
+  MAX_INLINE_CONTAINER_DEPTH,
+} from '../../../store/package/ooxml-shared.ts';
 import type {
   OoxmlElement,
   OoxmlNode,
   OoxmlParagraphNode,
 } from '../../../store/package/ooxml-tree.ts';
 import { paragraphModelTextOf } from '../../../store/store/paragraph-model-text.ts';
-import { paragraphOffsetIndex } from '../../../store/store/tree-op-segments.ts';
+import {
+  paragraphOffsetIndex,
+  transientParagraphOffsetIndex,
+  type ParagraphOffsetIndex,
+} from '../../../store/store/tree-op-segments.ts';
+import { formatRunsOf } from '../compose/inline.ts';
+import { moveRangeNodes, whilePending, type MoveHalf } from '../model/move-ranges.ts';
 import { REVISION_ROLE } from '../model/revision-ids.ts';
 import { equationAtom, type EquationAtom } from './equations.ts';
 import {
+  isUnit,
   markSpace,
   paragraphSpace,
   type OrderedContainerToken,
@@ -35,6 +47,7 @@ import { loadFieldPiece, loadRun, simpleFieldAtom } from './runs.ts';
 import {
   checkDepth,
   markerLabels,
+  markPrompt,
   moveName,
   pushClose,
   pushItem,
@@ -42,6 +55,7 @@ import {
   pushZero,
   type Labels,
   type LoadState,
+  type MoveRange,
 } from './state.ts';
 
 /** A whole complex field being gathered: its item, its pieces and its format records. */
@@ -58,7 +72,7 @@ export interface FieldBuild {
 /** What the walk of one paragraph's inline content knows. */
 export interface ParagraphLoad {
   readonly node: OoxmlParagraphNode;
-  readonly index: ReturnType<typeof paragraphOffsetIndex>;
+  readonly index: ParagraphOffsetIndex;
   /** The engine's model text: an atom's character is read from it. */
   readonly text: string;
   /** The space of the paragraph's units. */
@@ -97,21 +111,68 @@ export function atomCharAt(ctx: ParagraphLoad, span: { readonly start: number } 
   return span ? ctx.text.charAt(span.start) || OBJECT_CHAR : OBJECT_CHAR;
 }
 
-/** A complex field is one unit: its begin node, and every node it covers, to the begin node. */
-function fieldCover(index: ParagraphLoad['index']): Map<string, string> {
-  const coveredBy = new Map<string, string>();
-  for (const segment of index.segments) {
-    if (!isFieldChar(segment.node) || !segment.removeNodeIds?.length) {
-      continue;
-    }
+/** The engine's whole complex fields: the segment of each one's begin node. */
+const wholeFields = (index: ParagraphOffsetIndex) =>
+  index.segments.filter((segment) => isFieldChar(segment.node) && segment.removeNodeIds?.length);
 
+/** A complex field is one unit: its begin node, and every node it covers, to the begin node. */
+function fieldCover(index: ParagraphOffsetIndex): Map<string, string> {
+  const coveredBy = new Map<string, string>();
+  for (const segment of wholeFields(index)) {
     coveredBy.set(segment.node.id, segment.node.id);
-    for (const id of segment.removeNodeIds) {
+    for (const id of segment.removeNodeIds ?? []) {
       coveredBy.set(id, segment.node.id);
     }
   }
 
   return coveredBy;
+}
+
+/** The content of each run, to the node that holds the run: the paragraph, a link, a revision. */
+function runHomes(paragraph: OoxmlParagraphNode): Map<string, string> {
+  const homes = new Map<string, string>();
+  const visit = (node: OoxmlElement, depth: number): void => {
+    for (const child of node.children) {
+      if (child.kind === 'run') {
+        for (const content of child.children) {
+          homes.set(content.id, node.id);
+        }
+      } else if (child.kind !== 'textValue' && depth < MAX_INLINE_CONTAINER_DEPTH) {
+        visit(child, depth + 1);
+      }
+    }
+  };
+  visit(paragraph, 0);
+  return homes;
+}
+
+/**
+ * The engine's offset index of a paragraph, but for a complex field whose runs are not all where
+ * its begin run is: one unit cannot hold a link or a revision that starts or ends in the field (a
+ * table of contents field whose result is a link, a suggestion in a field's result). Such a field
+ * loads as its markers and its result, as a field over two paragraphs does, as the room holds it.
+ */
+function offsetIndexOf(paragraph: OoxmlParagraphNode): ParagraphOffsetIndex {
+  const index = paragraphOffsetIndex(paragraph);
+  const fields = wholeFields(index);
+  if (fields.length === 0) {
+    return index;
+  }
+
+  const homes = runHomes(paragraph);
+  const split = new Set(
+    fields
+      .filter((field) =>
+        field.removeNodeIds?.some((id) => homes.get(id) !== homes.get(field.node.id))
+      )
+      .map((field) => field.node.id)
+  );
+  if (split.size === 0) {
+    return index;
+  }
+
+  const spans = atomicFieldSpansOf(paragraph).filter((span) => !split.has(span.node.id));
+  return transientParagraphOffsetIndex(paragraph, spans);
 }
 
 /** Load one paragraph: its inline content, then its mark. */
@@ -122,11 +183,11 @@ export function loadParagraph(
   depth: number
 ): void {
   checkDepth(state, depth);
-  const index = paragraphOffsetIndex(node);
+  const index = offsetIndexOf(node);
   const ctx: ParagraphLoad = {
     node,
     index,
-    text: paragraphModelTextOf(node),
+    text: paragraphModelTextOf(node, index.segments),
     space: paragraphSpace(state.doc.file, node.id),
     markKey: markSpace(state.doc.file, node.id),
     coveredBy: fieldCover(index),
@@ -140,9 +201,17 @@ export function loadParagraph(
     if (!isParagraphProperties(child)) loadInline(state, child, labels, ctx, depth + 1);
   }
 
-  for (const field of ctx.fields.values()) {
-    const item = state.items[field.at];
-    if (item) state.items[field.at] = { ...item, pieces: field.pieces, fmts: field.fmts };
+  for (const { at, pieces, fmts } of ctx.fields.values()) {
+    const item = state.items[at];
+    if (item) {
+      // The field's face is that of the run a format reaches, as the engine reads it
+      const run = pieces[formatRunsOf(pieces).indexOf(true)]?.node;
+      const face =
+        run === undefined || run.kind === 'textValue'
+          ? item.face
+          : (childWhere(run, isRunProperties) ?? null);
+      state.items[at] = { ...item, face, pieces, fmts };
+    }
   }
 
   pushMark(state, ctx, labels, start);
@@ -299,24 +368,54 @@ function loadRevisionWrapper(
   depth: number
 ): boolean {
   let inner: Labels;
+  // A file's move wrapper that no range holds gets range markers
+  let unranged: UnrangedMove | null = null;
   if (node.kind === 'revisionInsert' || isWml(node, 'ins')) {
     inner = { ...labels, by: state.revisions.suggestionFor(node, state.markRoles.run) };
   } else if (node.kind === 'revisionDelete' || isWml(node, 'del')) {
     const deleter = state.revisions.suggestionFor(node, REVISION_ROLE.deleteIn(ctx.markKey));
     inner = { ...labels, dels: [...labels.dels, deleter] };
   } else if (node.kind === 'revisionMoveFrom' || isWml(node, 'moveFrom')) {
+    const ranged = isRanged(state.moveFrom);
     const deleter = movedBy(state, node, state.moveFrom, REVISION_ROLE.moveFromIn(ctx.markKey));
-    inner = { ...labels, dels: [...labels.dels, deleter], move: moveName(state.moveFrom, node) };
+    const move = moveName(state.moveFrom, node);
+    inner = { ...labels, dels: [...labels.dels, deleter], move };
+    unranged = ranged ? null : { half: 'From', move, suggestion: deleter };
   } else if (node.kind === 'revisionMoveTo' || isWml(node, 'moveTo')) {
+    const ranged = isRanged(state.moveTo);
     const by = movedBy(state, node, state.moveTo, REVISION_ROLE.moveTo);
-    inner = { ...labels, by, move: moveName(state.moveTo, node) };
+    const move = moveName(state.moveTo, node);
+    inner = { ...labels, by, move };
+    unranged = ranged ? null : { half: 'To', move, suggestion: by };
   } else {
     return false;
   }
 
+  if (unranged === null) {
+    loadInlineChildren(state, node, inner, ctx, depth);
+    return true;
+  }
+
+  // Between markers made as compose wrote them for such a move, so a fold reads back the same
+  const ids = [`${node.id}<`, `${node.id}>`] as const;
+  const { half, move, suggestion } = unranged;
+  const [start, end] = moveRangeNodes(state.doc, half, move, suggestion, ids);
+  const markers = { ...whilePending(suggestion), within: labels.within };
+  pushZero(state, start, markers, { moveRange: true, ...fieldSlotOf(ctx) });
   loadInlineChildren(state, node, inner, ctx, depth);
+  pushZero(state, end, markers, { moveRange: true, ...fieldSlotOf(ctx) });
   return true;
 }
+
+/** A move wrapper of a file that wrote no range markers around it. */
+interface UnrangedMove {
+  readonly half: MoveHalf;
+  readonly move: string;
+  readonly suggestion: string;
+}
+
+/** Whether a move wrapper comes inside a range of its own: after a range start, still open. */
+const isRanged = (range: MoveRange): boolean => range.open.length > 0 || range.start !== null;
 
 /** A simple field or an equation that the engine counts as one unit, at `span`. */
 function loadOneUnitAtom(
@@ -334,8 +433,11 @@ function loadOneUnitAtom(
     dels: [],
     fmts: [],
   };
+  let face: OoxmlElement | null = null;
   if (node.localName === 'fldSimple') {
-    atom = simpleFieldAtom(state, node, ctx);
+    const field = simpleFieldAtom(state, node, ctx);
+    atom = field;
+    face = field.face;
   } else if (node.localName === 'oMath' || node.localName === 'oMathPara') {
     atom = equationAtom(state, node, ctx.markKey);
   }
@@ -349,6 +451,7 @@ function loadOneUnitAtom(
     ...(atom.pieces ? { pieces: atom.pieces } : {}),
     run: node.id,
     bare: true,
+    face,
     by: atom.by ?? labels.by,
     dels: [...labels.dels, ...atom.dels],
     fmts: atom.fmts,
@@ -376,10 +479,11 @@ function loadInlineControl(
   const first = state.items.length;
   for (const child of content?.children ?? []) loadInline(state, child, labels, ctx, depth + 1);
 
-  // A control showing its prompt: the prompt is not content
+  // A control showing its prompt: the prompt's units are not content. Its zero-length markers (a
+  // discussion's end and reference, a bookmark) stay beside content that replaces it, as the
+  // engine's value keeps them and as a block prompt's stay
   if (showsPlaceholder(node)) {
-    state.prompts.add(first - 1);
-    for (let k = first; k < state.items.length; k += 1) state.prompts.add(k);
+    markPrompt(state, first, isUnit);
   }
 
   pushClose(state, open, labels);

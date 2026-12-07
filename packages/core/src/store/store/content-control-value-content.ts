@@ -12,7 +12,11 @@ import {
   runContentOf,
   withoutPlaceholderStyle,
 } from './content-control-checkbox.ts';
-import { runPropertiesNodeOf } from './tree-op-nodes.ts';
+import {
+  contentControlContentOf,
+  isShowingPlaceholder,
+  runPropertiesNodeOf,
+} from './tree-op-nodes.ts';
 import type { TreeOpEffect } from './tree-op-types.ts';
 
 /** Mints the single run that becomes a control's display, given the face it should keep. */
@@ -77,8 +81,73 @@ function isOtherBlock(node: OoxmlNode): boolean {
   );
 }
 
+/**
+ * `nodes` without the ones `drop` names, at every depth within the walk's bound. A list that
+ * loses nothing is returned as it is, so an untouched node stays the same object.
+ */
+export function withoutNodes(
+  nodes: readonly OoxmlNode[],
+  drop: (node: OoxmlNode) => boolean,
+  depth = 0
+): readonly OoxmlNode[] {
+  const kept = nodes
+    .filter((node) => !drop(node))
+    .map((node) => {
+      if (node.kind === 'textValue' || depth >= MAX_DEPTH) return node;
+      const children = withoutNodes(node.children, drop, depth + 1);
+      return children === node.children ? node : ({ ...node, children } as OoxmlNode);
+    });
+  return kept.length === nodes.length && kept.every((node, k) => node === nodes[k]) ? nodes : kept;
+}
+
+/** A move's words or a marker of its range: one half of a pending move. */
+const MOVE_KINDS: ReadonlySet<OoxmlNode['kind']> = new Set([
+  'revisionMoveFrom',
+  'revisionMoveTo',
+  'moveFromRangeStart',
+  'moveFromRangeEnd',
+  'moveToRangeStart',
+  'moveToRangeEnd',
+]);
+
+/** Whether `nodes` hold part of a pending move, at every depth within the walk's bound. */
+function holdsMove(nodes: readonly OoxmlNode[], depth: number): boolean {
+  return nodes.some(
+    (node) =>
+      node.kind !== 'textValue' &&
+      (MOVE_KINDS.has(node.kind) || (depth < MAX_DEPTH && holdsMove(node.children, depth + 1)))
+  );
+}
+
+/**
+ * The content a value or typed words replace (`valueContent`): the control's content, and of a
+ * prompt the control shows, its words without the ones a pending deletion strikes. Those are
+ * the prompt's: content replaces the prompt with every record on it, as Word drops the
+ * prompt's runs, and the glossary keeps them with the prompt (`promptToRetain`). Kept beside
+ * the value as its history, they showed struck prompt words beside it, and a typed character
+ * landed inside the deletion.
+ *
+ * Null, a refusal, for a prompt that holds part of a pending move: the glossary is a document of
+ * its own (ECMA-376 Part 1, 17.12), and a move's halves pair by their range's name in one
+ * document (17.13.5.21 to 17.13.5.24), so the prompt cannot take that half with it. Deciding the
+ * move first lets the content in.
+ */
+export function replacedContentOf(control: OoxmlNode): OoxmlElement | undefined | null {
+  const content = contentControlContentOf(control);
+  if (!content || !isShowingPlaceholder(control)) {
+    return content;
+  }
+
+  if (holdsMove(content.children, 0)) {
+    return null;
+  }
+
+  const children = withoutNodes(content.children, (node) => node.kind === 'revisionDelete');
+  return children === content.children ? content : ({ ...content, children } as OoxmlElement);
+}
+
 /** A run that only anchors a comment. The range markers around it stay, so it stays too. */
-function isCommentAnchorRun(node: OoxmlNode): boolean {
+export function isCommentAnchorRun(node: OoxmlNode): boolean {
   if (node.kind !== 'run') return false;
   const content = runContentOf(node);
   return content.length === 1 && isWml(content[0]!, 'commentReference');

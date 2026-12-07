@@ -2,10 +2,10 @@
 // with no notes part, typed in, rejected, accepted and saved; the organiser's deletion,
 // conversion and note properties, each undone and made again; a party refused by the host's party
 // rule; two new notes at once, alike on every copy; a deletion while another person types in
-// the note; a party's take-back; a party's new note and deleted note, each one card that
-// decides the note's text with its reference, as Word writes them; and a party's deletion over
-// its own new reference, which takes the note too. After each step every copy is the room's,
-// and every editor shows what its list composes.
+// the note; a party's take-back, also of a note that holds the organiser's moved words; a party's
+// new note and deleted note, each one card that decides the note's text with its reference, as
+// Word writes them; and a party's deletion over its own new reference, which takes the note too.
+// After each step every copy is the room's, and every editor shows what its list composes.
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { readOoxmlPackage, type OoxmlPackage } from '../../../../store/package/ooxml-package.ts';
@@ -13,16 +13,21 @@ import { serializeOoxmlPart } from '../../../../store/package/ooxml-tree.ts';
 import { settingsPartOf } from '../../../../store/package/note-properties.ts';
 import { orderedCardOf } from '../../card-of.ts';
 import { orderedCardSeen } from '../../change/apply-decide.ts';
+import type { OrderedChange } from '../../change/types.ts';
 import type { OrderedLocalRoom } from '../../client/local-room.ts';
 import { openOrderedWordFile } from '../../client/open.ts';
+import { orderedViewParagraph } from '../../compose/compose.ts';
 import { composeOrderedPackage } from '../../compose/package.ts';
 import { orderedCards } from '../../decide.ts';
+import { orderedPlaceAt } from '../../edits/places.ts';
+import { encodeOrderedClientMessage } from '../../protocol/codec.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import { docx, MATRIX_EXTRAS, p, t } from '../word-fixtures.ts';
 import {
   BODY,
   caretAt,
   closeAll,
+  CODE,
   editorXml,
   FILE as PLAIN,
   HeldTransport,
@@ -31,6 +36,7 @@ import {
   localRoom,
   ORGANISER,
   PARTY,
+  ROOM,
   sameAsRoom,
   settle,
   surface,
@@ -45,6 +51,7 @@ afterEach(closeAll);
 const review = reviewTestModule();
 
 const ENDNOTES = '/word/endnotes.xml';
+const FOOTNOTES = '/word/footnotes.xml';
 const REFERENCE =
   '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>';
 
@@ -406,6 +413,75 @@ describe('notes in an ordered room (group 9.9)', () => {
     }
   });
 
+  // A host's move of the organiser put words of the file's note into Ana's new note. Her undo
+  // took the note back, and the room moved the words into the next note, the organiser's.
+  test("a party's undo takes the organiser's moved words in its new note with it", async () => {
+    const { room, ana, olive } = await people(NOTED);
+    caretAt(ana, 1, 4);
+    expect(surface(ana).insertNote('footnote')).toBe(true);
+    await settle();
+    caretAt(olive, 1, 8);
+    expect(surface(olive).insertNote('footnote')).toBe(true);
+    await settle();
+    surface(olive).insertPlainText('Olive note.');
+    await settle();
+    const doc = room.room.document;
+    const [note = ''] = pendingOf(room, 'Ana');
+    const noteAt = (index: number, offset: number) => {
+      const view = orderedViewParagraph(doc, FOOTNOTES, index);
+      if (!view) throw new Error(`no note paragraph ${index}`);
+      return orderedPlaceAt(view, offset);
+    };
+    const anaParagraph = [3, 4].find(
+      (i) => orderedViewParagraph(doc, FOOTNOTES, i)?.mark.by === note
+    );
+    // The host sends " net" of the file's note into Ana's note, as the room's wire has it
+    const host = room.transport({ person: testPerson('Olive'), ...ORGANISER }).connect({
+      open: () => {},
+      close: () => {},
+      message: () => {},
+    });
+    const namespace = 'olive-host';
+    host.send(
+      encodeOrderedClientMessage({
+        v: 3,
+        type: 'hello',
+        room: ROOM,
+        file: 1,
+        last: 0,
+        code: CODE,
+        namespace,
+      })
+    );
+    await settle(4);
+    const move = { from: noteAt(2, 14), to: noteAt(2, 18), place: noteAt(anaParagraph ?? -1, 1) };
+    const change = {
+      v: 1,
+      id: `${namespace}:1`,
+      kind: 'move',
+      part: FOOTNOTES,
+      mode: 'edit',
+      ...move,
+    };
+    host.send(
+      encodeOrderedClientMessage({ v: 3, type: 'changes', changes: [change as OrderedChange] })
+    );
+    await settle();
+    checked(room, ana, olive);
+    expect(notesXml(ana, 'footnotes')).toContain(' net');
+    exec(ana, { type: 'undo' });
+    await settle();
+    checked(room, ana, olive);
+    for (const person of [ana, olive]) {
+      const notes = notesXml(person, 'footnotes');
+      expect([notes.includes(' net'), notes.includes('Olive note.')]).toEqual([false, true]);
+    }
+    // Saved and opened again: the same notes
+    const { pkg, again } = await saved(ana);
+    expect(xmlOf(again, FOOTNOTES)).toBe(xmlOf(pkg, FOOTNOTES));
+    expect(xmlOf(pkg, FOOTNOTES)).toBe(notesXml(ana, 'footnotes'));
+  });
+
   test("a party's deleted note: its text struck with its reference, one card, decided and saved", async () => {
     const { room, ana, olive, link } = await people(NOTED, true);
     // Olive types in the note while Ana's deletion is on its way
@@ -678,6 +754,33 @@ describe('notes in an ordered room (group 9.9)', () => {
       expect(statusOf(hidden)).toBe('pending');
       expect(orderedCards(room.room.document).map((card) => card.id)).toEqual([hidden]);
     });
+
+  // The editor alone shows nobody Word's own notes (its separators), so a change a page sends
+  // into one is refused by name, for the organiser and a party alike
+  test('a change into a separator note is refused for the organiser and a party', async () => {
+    const { room, ana, olive } = await people(NOTED);
+    const separator = orderedViewParagraph(room.room.document, FOOTNOTES, 0);
+    if (!separator) {
+      throw new Error('no separator note');
+    }
+
+    const place = orderedPlaceAt(separator, 0);
+    const senders = [
+      { person: ana, name: 'Ana', login: PARTY, mode: 'suggest' },
+      { person: olive, name: 'Olive', login: ORGANISER, mode: 'edit' },
+    ] as const;
+    for (const { person, name, login, mode } of senders) {
+      const namespace = person.handle.session.namespace;
+      const actor = { person: testPerson(name), ...login, namespace };
+      const change = { v: 1, id: `${namespace}:900`, kind: 'insert', part: FOOTNOTES, mode, place };
+      const sent = room.room.submit(actor, [{ ...change, text: 'X' }]);
+      expect(sent.refused.map((refusal) => refusal.reason)).toEqual(['hidden-target']);
+    }
+
+    await settle();
+    checked(room, ana, olive);
+    expect(notesXml(olive, 'footnotes')).not.toContain('>X<');
+  });
 
   // Found by the editor acceptance checks: the list kept the new notes part's story after its last
   // note went, and no copy wrote the part. Word keeps a notes part with its separators once its

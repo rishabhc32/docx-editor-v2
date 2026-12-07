@@ -22,6 +22,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -171,7 +172,7 @@ for (const item of CASES)
       expect(agrees(room, alone(flavours, false, item.paragraph, item.offset), false)).toBe(
         'agrees'
       );
-      checkSaveAndLoad(room.room.document, item.sample, packageOf(FILE));
+      checkSaveAndLoad(room.room.document, item.sample, packageOf(FILE), roomMedia(room));
       expect(olive.handle.session.undo()).toBe(true);
       await settle(16);
       checked(room, [olive, ana]);
@@ -195,7 +196,12 @@ for (const item of CASES)
       // Word's tracked paste holds both spaces in its one insertion (W4 sample h)
       expect(anasInsertions(olive)).toEqual([item.inserted]);
       expect(agrees(room, alone(flavours, true, item.paragraph, item.offset), true)).toBe('agrees');
-      checkSaveAndLoad(room.room.document, `party ${item.sample}`, packageOf(FILE));
+      checkSaveAndLoad(
+        room.room.document,
+        `party ${item.sample}`,
+        packageOf(FILE),
+        roomMedia(room)
+      );
       const [card] = olive.editor
         .getReviewItems()
         .filter((placement) => placement.kind === 'revision')

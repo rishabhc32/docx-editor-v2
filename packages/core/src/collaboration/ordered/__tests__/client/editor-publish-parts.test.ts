@@ -19,6 +19,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -122,7 +123,9 @@ test("a save from either copy holds the room's parts and reopens", async () => {
   }
   const base = readOoxmlPackage(FILE);
   if (!base.ok) throw new Error(base.reason);
-  const composed = readOoxmlPackage(orderedPackageBytes(room.room.document, base.package));
+  const composed = readOoxmlPackage(
+    orderedPackageBytes(room.room.document, base.package, roomMedia(room))
+  );
   if (!composed.ok) throw new Error(composed.reason);
   for (const person of [olive, ana]) {
     const bytes = new Uint8Array(await person.editor.save());

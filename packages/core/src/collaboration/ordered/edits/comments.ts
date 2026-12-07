@@ -7,9 +7,15 @@ import type { OoxmlElement } from '../../../store/package/ooxml-tree.ts';
 import { commentElementOf } from '../../../store/store/comment-element.ts';
 import { stampedParagraph } from '../../../store/store/comment-writes.ts';
 import type { OrderedIdMinter } from '../change/ids.ts';
-import { commentRangeItems, threadRootOf, type OrderedComment } from '../model/comments.ts';
+import {
+  commentMarkerOf,
+  commentRangeItems,
+  threadRootOf,
+  type OrderedComment,
+  type OrderedCommentMarker,
+} from '../model/comments.ts';
 import { createOrderedItem } from '../model/document.ts';
-import { insertItems } from '../model/mutations.ts';
+import { insertItems, relabel } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import { recordUndo } from '../model/undo-record.ts';
 import type {
@@ -21,6 +27,7 @@ import type {
 } from '../model/types.ts';
 import { withChildren } from '../ooxml-nodes.ts';
 import type { Ctx } from './context.ts';
+import { pendingControlAround } from './direct.ts';
 import { freshDecimal, itemBefore, wml } from './marker.ts';
 import { mintParagraph } from './para-ids.ts';
 import type { OrderedResolvedPlace } from './places.ts';
@@ -166,6 +173,23 @@ function addComment(
 }
 
 /**
+ * Give each new marker in a pending new control to that control's insertion, as Word writes it in
+ * the one `w:ins` that holds the control: a reject takes it with the control.
+ */
+function joinPendingControls(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  markers: RangeMarkers
+): void {
+  for (const marker of [markers.start, markers.end, markers.reference]) {
+    const by = pendingControlAround(doc, story, marker);
+    if (by !== null) {
+      relabel(doc, story, marker, { by });
+    }
+  }
+}
+
+/**
  * A new comment thread of `text` on the units from `from` up to `to` (a caret at `from` when
  * they are one place): its range start before the first, its range end and its reference before
  * the last place. Returns the comment's id.
@@ -188,6 +212,7 @@ export function insertComment(
   // Read after the start went in: at a caret, the end follows the start
   const last = itemBefore(ctx, to);
   insertItems(ctx.doc, ctx.story, ctx.story.tree.prev(last), [markers.end, markers.reference]);
+  joinPendingControls(ctx.doc, ctx.story, markers);
   putRange(ctx.doc, id, ctx.story, markers);
   addComment(ctx, id, text, null);
   return id;
@@ -253,9 +278,40 @@ function withParaId(writer: OrderedCommentWriter, comment: OrderedComment): Orde
 }
 
 /**
+ * The item a reply's `marker` goes after, beside its parent's marker `at`, as the engine orders
+ * the markers at one place (`coincidentInsertIndex`): a start after the starts that follow the
+ * parent's, an end before the ends that come before it, a reference after the references that
+ * follow it. So a thread's starts and references run oldest first, and its ends the other way.
+ */
+function besideParent(
+  story: OrderedStory,
+  at: OrderedItem,
+  marker: OrderedCommentMarker
+): OrderedItem | null {
+  const { tree } = story;
+  const same = (item: OrderedItem | null): item is OrderedItem =>
+    item !== null && commentMarkerOf(item.node)?.marker === marker;
+  if (marker === 'end') {
+    let first = at;
+    for (let item = tree.prev(first); same(item); item = tree.prev(first)) {
+      first = item;
+    }
+
+    return tree.prev(first);
+  }
+
+  let last = at;
+  for (let item = tree.next(last); same(item); item = tree.next(last)) {
+    last = item;
+  }
+
+  return last;
+}
+
+/**
  * A reply of `text` to the thread of comment `id`: it answers the thread's first comment, and
- * its range sits beside that comment's, as the engine anchors a reply over its parent's range
- * (starts outer to inner, ends inner to outer, references outer to inner). Returns its id.
+ * its range sits on that comment's, after the thread's earlier replies, as the engine anchors a
+ * reply over its parent's range. Returns its id.
  */
 export function replyToComment(writer: OrderedCommentWriter, id: string, text: string): string {
   const { doc } = writer;
@@ -268,9 +324,10 @@ export function replyToComment(writer: OrderedCommentWriter, id: string, text: s
   const { story, start, end, reference } = rangeOf(doc, root.id);
   const reply = newCommentId(writer);
   const markers = rangeMarkers(writer.ids, reply, start, end);
-  insertItems(doc, story, start, [markers.start]);
-  insertItems(doc, story, story.tree.prev(end), [markers.end]);
-  insertItems(doc, story, reference ?? markers.end, [markers.reference]);
+  insertItems(doc, story, besideParent(story, start, 'start'), [markers.start]);
+  insertItems(doc, story, besideParent(story, end, 'end'), [markers.end]);
+  insertItems(doc, story, besideParent(story, reference ?? end, 'reference'), [markers.reference]);
+  joinPendingControls(doc, story, markers);
   putRange(doc, reply, story, markers);
   addComment(writer, reply, text, root.id);
   return reply;

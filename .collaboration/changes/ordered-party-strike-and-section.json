@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy refused a party's deletion, control value or new link target over words with another person's pending run format, and the take-back of such a deletion, as others_suggestions. It also refused Enter in the paragraph that ends another person's pending section change as nested, though Enter keeps that section record on the mark that ends the section. The editor alone and the host's check allow all three.",
+  "after": "Those changes pass: a reject or take-back of the deletion keeps the other person's format, as the editor alone does, and Enter copies a mark's pending format and paragraph records to the new mark but not the section's own record.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room allows more changes; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-party-rules.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-sections-over-pending.test.ts"
+  ],
+  "changeset": "ordered-party-strike-and-section",
+  "migration": null
+}

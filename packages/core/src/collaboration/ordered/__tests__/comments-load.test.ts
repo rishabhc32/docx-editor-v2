@@ -354,12 +354,15 @@ describe('the comments through save, reopen and a checkpoint', () => {
 
   test('a checkpoint opens to the same comments, under its own file number and as file 1', async () => {
     for (const [, bytes] of FIXTURES) {
-      const { base, document } = opened(bytes, 3);
+      const { base, document, wordBase } = opened(bytes, 3);
       const checkpoint = await written((options) =>
         writeOrderedCheckpoint(document, base, options)
       );
       for (const file of [3, 1]) {
-        const reopened = openOrderedCheckpoint(checkpoint, { file }).document;
+        const reopened = openOrderedCheckpoint(checkpoint, {
+          file,
+          wordBase: wordBase.bytes,
+        }).document;
         expect(commentsOf(reopened)).toEqual(commentsOf(document));
       }
     }

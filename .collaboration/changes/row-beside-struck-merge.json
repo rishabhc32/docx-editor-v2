@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The engine planned the removal of a table row with every merged cell in the next kept row. A new row above another person's pending row deletion, where that row starts a vertical merge or continues one, joined their deletion's card, so the organiser's reject of the new row was refused as incomplete-group in the editor and in a room.",
+  "after": "A row's removal plans with it only a continuation in the next kept row that loses its merge, and a tracked merge. The new row is accepted or rejected alone, and the other person's row deletion and its merge stay as they were.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Checkpoints do not change. Every copy applies the change log with the same code version, so the copies agree. A logged decision of several cards that left such a row pending decides it too when this version replays the log; ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/store/__tests__/revision-table-geometry.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-row-above-merge.test.ts"
+  ],
+  "changeset": "row-beside-struck-merge",
+  "migration": null
+}

@@ -21,6 +21,7 @@ import {
 import { OrderedLocalRoom, type OrderedLocalLogin } from '../../client/local-room.ts';
 import type { OrderedClientRefusalReport } from '../../client/refusal.ts';
 import type { OrderedSchedule } from '../../client/link.ts';
+import type { OrderedResourceOptions } from '../../compose/resources.ts';
 import type { OrderedMediaUploader, OrderedMediaUploadResult } from '../../client/media-uploads.ts';
 import type { OrderedMediaReader } from '../../client/media-reads.ts';
 import type { OrderedTransport } from '../../client/transport.ts';
@@ -28,10 +29,21 @@ import type { OrderedPerson } from '../../model/person.ts';
 import type { OrderedDocument } from '../../model/types.ts';
 import type { OrderedRoomPolicy } from '../../room/policy.ts';
 import type { EditorModule } from '../../../../contracts/modules.ts';
-import type { ImageDecodePort } from '../../../../store/package/image-resources.ts';
+import {
+  validateRasterHeader,
+  type ImageDecodePort,
+} from '../../../../store/package/image-resources.ts';
 import type { ContentLockPolicy } from '../../../../store/package/ooxml-edit.ts';
 import { docx, p, t } from '../word-fixtures.ts';
 import { testPerson } from '../test-persons.ts';
+import { isCheckpoint } from '../../client/open-snapshot.ts';
+import {
+  firstRoomFile,
+  readWordBase,
+  roomFileOf,
+  storedWordBase,
+  storeWordBase,
+} from '../word-bases.ts';
 
 export const BODY = '/word/document.xml';
 export const CODE = 'test-code';
@@ -43,6 +55,18 @@ export const FILE = docx(
 );
 
 export type Editor = ReturnType<typeof createDocxEditor>;
+
+/** Decodes by the raster header, as the browser port does, without a browser. */
+export const decodePort = (): ImageDecodePort => ({
+  async decode(bytes, mime) {
+    const header = validateRasterHeader(bytes, mime);
+    if (!header) {
+      throw new Error('not an image');
+    }
+
+    return { pixelWidth: header.pixelWidth, pixelHeight: header.pixelHeight, dpiX: 96, dpiY: 96 };
+  },
+});
 
 export interface Person {
   readonly name: string;
@@ -69,17 +93,34 @@ export function localRoom(
     policy?: OrderedRoomPolicy;
     /** The room's relaxation of content-control locks. Default: none, Word's lock. */
     contentLockPolicy?: ContentLockPolicy;
-    /** The media the room's storage holds from the start. Default: none. */
+    /** More media the room's storage holds from the start. Default: none. */
     blobs?: ReadonlyMap<string, Uint8Array>;
-    /** The room's Word file number. Default: 1. */
+    /** The room's file number. Default: 1. */
     file?: number;
+    /** The room's base a checkpoint names. Default: the stored one it names. */
+    wordBase?: Uint8Array;
   } = {}
 ): OrderedLocalRoom {
   let tick = 0;
+  if (options.wordBase !== undefined) {
+    storeWordBase(options.wordBase);
+  }
+
+  // A room made from a Word file starts from the first file a host writes, with its pictures
+  const file = options.file ?? 1;
+  const first = isCheckpoint(wordFile) ? undefined : firstRoomFile(wordFile, file);
+  const wordBase = options.wordBase ?? first?.wordBase ?? storedWordBase(wordFile);
+  if (wordBase === undefined) {
+    throw new Error('the host holds no base for this checkpoint');
+  }
+
+  const blobs = new Map([...(first?.media ?? []), ...(options.blobs ?? [])]);
   return new OrderedLocalRoom({
     room: ROOM,
-    wordFile,
-    file: options.file ?? 1,
+    roomFile: first?.roomFile ?? wordFile,
+    file,
+    wordBase,
+    blobs,
     code: CODE,
     now: options.now ?? (() => Date.UTC(2026, 9, 28, 9, 0, 0) + 1000 * tick++),
     ...(options.autoSave === undefined ? {} : { autoSave: options.autoSave }),
@@ -88,8 +129,15 @@ export function localRoom(
     ...(options.contentLockPolicy === undefined
       ? {}
       : { contentLockPolicy: options.contentLockPolicy }),
-    ...(options.blobs === undefined ? {} : { blobs: options.blobs }),
   });
+}
+
+/**
+ * The room's storage as a save reads it: every picture by its SHA-256, the file's own ones from
+ * the room's start and the ones people add, as a host serves them.
+ */
+export function roomMedia(room: OrderedLocalRoom): OrderedResourceOptions {
+  return { blobs: (sha256) => room.blob(sha256) };
 }
 
 export const ORGANISER: Omit<OrderedLocalLogin, 'person'> = {
@@ -115,6 +163,8 @@ export async function join(
     /** The login's person, which the session stamps too. Default: `testPerson(name)`. */
     readonly person?: OrderedPerson;
     readonly wordFile?: Uint8Array;
+    /** How the host reads the base a checkpoint names. Default: the test store of bases. */
+    readonly wordBase?: OrderedCollaborationOptions['wordBase'];
     readonly transport?: OrderedTransport;
     /** How the host stores new pictures. Default: the room's storage, as this login. */
     readonly upload?: OrderedMediaUploader;
@@ -136,6 +186,8 @@ export async function join(
     readonly onApplyError?: OrderedCollaborationOptions['onApplyError'];
     /** The editor's `contentLockPolicy` option. Default: none, Word's lock. */
     readonly contentLockPolicy?: ContentLockPolicy;
+    /** The session's namespace, which names its change ids. Default: a new one. */
+    readonly namespace?: string;
   } = {}
 ): Promise<Person> {
   const refusals: OrderedClientRefusalReport[] = [];
@@ -147,7 +199,8 @@ export async function join(
     code: CODE,
     identity: { actorId: person.id, name },
     person,
-    wordFile: async () => options.wordFile ?? FILE,
+    roomFile: async (_location, file) => roomFileOf(options.wordFile ?? FILE, file),
+    wordBase: options.wordBase ?? readWordBase,
     onRefused: (report) => refusals.push(report),
     // Pictures read back from the room's storage, by hash (design D14)
     media:
@@ -163,6 +216,7 @@ export async function join(
     ...(options.suggests === undefined ? {} : { suggests: options.suggests }),
     ...(options.offlineEditing === undefined ? {} : { offlineEditing: options.offlineEditing }),
     ...(options.onApplyError === undefined ? {} : { onApplyError: options.onApplyError }),
+    ...(options.namespace === undefined ? {} : { namespace: options.namespace }),
   });
   const container = document.createElement('div');
   document.body.append(container);
@@ -194,6 +248,19 @@ export async function join(
 /** Let every queued frame and publish run. */
 export async function settle(rounds = 8): Promise<void> {
   for (let k = 0; k < rounds; k += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Type `text` as a person types it: one key per task, through the editor's input, so the keys
+ * typed at one caret without a pause are one typing run, one undo step.
+ */
+export async function typeKeys(person: Person, text: string): Promise<void> {
+  for (const data of text) {
+    const pages = person.container.querySelector('.docx-pages');
+    const init = { bubbles: true, cancelable: true, inputType: 'insertText', data };
+    pages?.dispatchEvent(new InputEvent('beforeinput', init));
+    await settle();
+  }
 }
 
 export function surface(person: Person) {

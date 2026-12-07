@@ -22,6 +22,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -154,7 +155,7 @@ for (const item of CASES)
       expect(agrees(room, alone(flavours, false, item.paragraph, item.offset), false)).toBe(
         'agrees'
       );
-      checkSaveAndLoad(room.room.document, item.name, packageOf(FILE));
+      checkSaveAndLoad(room.room.document, item.name, packageOf(FILE), roomMedia(room));
       expect(olive.handle.session.undo()).toBe(true);
       await settle(16);
       checked(room, [olive, ana]);
@@ -178,7 +179,7 @@ for (const item of CASES)
       expect(editorXml(olive)).toMatch(item.shows);
       expect(editorXml(olive)).toMatch(/<w:ins [^>]*w:author="Ana"/);
       expect(agrees(room, alone(flavours, true, item.paragraph, item.offset), true)).toBe('agrees');
-      checkSaveAndLoad(room.room.document, `party ${item.name}`, packageOf(FILE));
+      checkSaveAndLoad(room.room.document, `party ${item.name}`, packageOf(FILE), roomMedia(room));
       const [card] = olive.editor
         .getReviewItems()
         .filter((placement) => placement.kind === 'revision')
@@ -210,7 +211,7 @@ describe("a paste inside another person's pending insertion, in an ordered room"
     expect(editorXml(olive)).toMatch(
       /<w:ins [^>]*w:author="Ana"[^>]*><w:r><w:t>rea<\/w:t><\/w:r><\/w:ins><w:r><w:rPr><w:b\/><\/w:rPr><w:t xml:space="preserve"> <\/w:t><\/w:r><w:r><w:rPr><w:b\/><\/w:rPr><w:t>XX/
     );
-    checkSaveAndLoad(room.room.document, 'beside an insertion', packageOf(FILE));
+    checkSaveAndLoad(room.room.document, 'beside an insertion', packageOf(FILE), roomMedia(room));
   });
 });
 

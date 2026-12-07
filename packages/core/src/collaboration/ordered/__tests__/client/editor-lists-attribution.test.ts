@@ -20,6 +20,7 @@ import {
   localRoom,
   ORGANISER,
   PARTY,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -39,7 +40,7 @@ const kinds = (room: ReturnType<typeof localRoom>): string[] =>
 function numbering(room: ReturnType<typeof localRoom>): string {
   const base = readOoxmlPackage(FILE);
   if (!base.ok) throw new Error('no base');
-  const bytes = orderedPackageBytes(room.room.document, base.package);
+  const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
   openOrderedWordFile(bytes, { file: 2 });
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');

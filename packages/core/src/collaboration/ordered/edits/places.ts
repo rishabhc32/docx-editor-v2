@@ -3,6 +3,7 @@
 // place means the same on every copy, whatever other edits came first; the resolver finds where
 // the place is in the view now.
 
+import { isNormalNote } from '../../../store/package/note-nodes.ts';
 import { findNode } from '../../../store/package/ooxml-edit.ts';
 import { isBlockToken } from '../compose/blocks.ts';
 import { orderedViewParagraph } from '../compose/compose.ts';
@@ -12,7 +13,7 @@ import { isNotesStory, noteKeyOf, notesWithHiddenReferences } from '../compose/n
 import { isHidden, itemAt, missingAddress, storyNamed } from '../model/document.ts';
 import { promptMarksOf } from '../model/prompt-marks.ts';
 import { addressLabel, OrderedRefusal } from '../model/refusal.ts';
-import { textBoxHostOf } from '../model/text-boxes.ts';
+import { textBoxGone } from '../model/text-boxes.ts';
 import {
   loadedSpace,
   type OrderedContainerToken,
@@ -56,29 +57,29 @@ function shownMarkFrom(doc: OrderedDocument, story: OrderedStory, from: OrderedI
 }
 
 /**
- * Refuses an item of a story whose holder no longer shows: a text box whose object went (its
- * insertion rejected or taken back, its deletion accepted), or a note none of whose references
- * shows. Compose writes neither, so a change there would be a pending suggestion that nothing
- * shows. A struck text box or note still shows, as Word shows it, and takes changes.
+ * Refuses an item of a story whose holder does not show: a text box whose object went (its
+ * insertion rejected or taken back, its deletion accepted), a note none of whose references
+ * shows, or one of Word's own notes (a separator or a continuation notice), which the editor
+ * alone does not show to edit (`isNormalNote`). A change there would be a pending suggestion that
+ * nothing shows. A struck text box or note still shows, as Word shows it, and takes changes.
  */
 export function refuseHiddenHolder(
   doc: OrderedDocument,
   story: OrderedStory,
   item: OrderedItem
 ): void {
-  const host = textBoxHostOf(doc, story.name);
-  if (host) {
-    const holder = doc.stories.get(host.host);
-    const atom = holder ? itemAt(holder, host.atom) : null;
-    if (!atom || isHidden(doc, atom))
-      throw new OrderedRefusal('hidden-target', 'the text box does not show');
-    return;
+  if (textBoxGone(doc, story.name)) {
+    throw new OrderedRefusal('hidden-target', 'the text box does not show');
   }
 
   if (!isNotesStory(story)) return;
   for (let back: OrderedItem | null = item; back; back = story.tree.prev(back)) {
     if (back.kind === 'close' && back.token === 'note' && back !== item) return;
     if (back.kind !== 'open' || back.token !== 'note') continue;
+    if (back.node && !isNormalNote(back.node)) {
+      throw new OrderedRefusal('hidden-target', 'the note does not show');
+    }
+
     const key = noteKeyOf(back);
     if (key !== undefined && notesWithHiddenReferences(doc).has(key))
       throw new OrderedRefusal('hidden-target', 'the note does not show');
@@ -169,13 +170,15 @@ function endOffsetOf(paragraph: OrderedViewParagraph, item: OrderedItem): number
 
 /**
  * Refuses a place whose address the story does not hold, by the reason it is missing: a
- * paragraph inside content kept whole as one item (a text box, a shape) is not covered.
+ * paragraph inside content kept whole as one item (a text box, a shape) is not covered, so no item
+ * of its space was ever made; a unit a cleanup removed from a space that keeps others is unknown.
  */
 function refuseMissing(doc: OrderedDocument, story: OrderedStory, place: OrderedPlace): never {
   const missing = missingAddress(doc, place);
   const loaded = loadedSpace(place.space);
   if (
     missing === 'unknown-address' &&
+    !story.spaces.has(place.space) &&
     loaded !== null &&
     (loaded.kind === 'b' || loaded.kind === 'm') &&
     findNode(story.part, loaded.node)

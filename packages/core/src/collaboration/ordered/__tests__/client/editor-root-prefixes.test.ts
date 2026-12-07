@@ -18,6 +18,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -87,7 +88,7 @@ describe("a shape whose prefixes only the file's root declares, in an ordered ro
     await settle(16);
     checked(room, [olive, ana]);
     expect(editorXml(ana)).not.toContain('<w:ins ');
-    checkSaveAndLoad(room.room.document, 'root prefixes', packageOf(FILE));
+    checkSaveAndLoad(room.room.document, 'root prefixes', packageOf(FILE), roomMedia(room));
   });
 
   test('an editor that leaves and rejoins while the room moves takes the room again', async () => {

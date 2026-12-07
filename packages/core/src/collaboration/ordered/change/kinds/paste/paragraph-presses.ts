@@ -1,9 +1,17 @@
 // What the list kinds of a paste share: one paragraph op on each of several paragraphs.
 
+import { paragraphOpKeeps } from '../../../compose/paragraph-ops.ts';
 import { runOrderedEdit, type OrderedEditOutcome } from '../../../edits/apply.ts';
-import type { Ctx, OrderedEditContext, OrderedReplacedFormat } from '../../../edits/context.ts';
+import {
+  shownParagraphProperties,
+  type Ctx,
+  type OrderedEditContext,
+  type OrderedReplacedFormat,
+} from '../../../edits/context.ts';
 import { settle } from '../../../edits/direct.ts';
+import { resolveOrderedPlace } from '../../../edits/places.ts';
 import type { OrderedParagraphOp } from '../../../model/types.ts';
+import { refuseLockedPlace } from '../../../locked-content.ts';
 import type { OrderedChangeAddress } from '../../types.ts';
 
 /** One paragraph's press: its mark, and the op it takes. */
@@ -38,8 +46,21 @@ export function pressParagraphs(
   }
 
   if (ctx.direct) {
-    settle(ctx.doc, sid);
+    settle(ctx, sid);
   }
 
   return { suggestions: [...suggestions], replaced };
+}
+
+/**
+ * Whether a press leaves its paragraph as it shows (`paragraphOpKeeps`), so it writes no record.
+ * A content lock around the paragraph refuses it first, as the press itself does.
+ */
+export function pressKeeps(ctx: Ctx, press: ParagraphPress): boolean {
+  const { paragraph } = resolveOrderedPlace(ctx.doc, ctx.story.name, press.mark);
+  refuseLockedPlace(ctx, paragraph.blocks);
+  let scratch = 0;
+  const mint = () => `check#${(scratch += 1)}`;
+  const shown = shownParagraphProperties(ctx, paragraph.mark);
+  return paragraphOpKeeps(ctx.story.part, shown, press.op, mint, ctx.attribution);
 }

@@ -61,7 +61,7 @@ import {
 /** A comment change without the fields the session adds (`v`, `id`). */
 type OrderedCommentBody = WithoutIds<OrderedCommentThreadChange>;
 
-/** What the session needs once the room's Word file is open. */
+/** What the session needs once the room's file is open. */
 export interface OrderedSessionCore {
   readonly replica: OrderedReplica;
   readonly base: OoxmlPackage;
@@ -231,9 +231,14 @@ export class OrderedSessionBase implements EditorCollaborationSession {
   /**
    * The room's refusal of an own change, reported once for the user action that made it: the
    * first refusal names the cause; the action's later changes, refused because they need the
-   * first one, are taken back without a report of their own.
+   * first one, are taken back without a report of their own. The redo steps go: a refused undo
+   * took nothing back, so its redo would make the words a second time.
    */
   protected reportRefusal(report: OrderedClientRefusalReport): void {
+    if (report.change !== undefined) {
+      this.history.clearRedo();
+    }
+
     const action = report.change === undefined ? undefined : this.#actions.get(report.change);
     if (action !== undefined) {
       if (this.#reportedActions.has(action)) {
@@ -717,6 +722,10 @@ export class OrderedSessionBase implements EditorCollaborationSession {
     }
 
     this.#dirty.clear();
+
+    // Where the selection goes is known from the list before the editor takes its version: a
+    // host read during the apply lays the pages out, and that layout must find the move
+    this.#carry.carry(doc, hold);
     let result = this.#apply(port, pkg);
     if (!result.ok) {
       pkg = publisher.full();
@@ -724,13 +733,15 @@ export class OrderedSessionBase implements EditorCollaborationSession {
     }
 
     if (!result.ok) {
+      this.#carry.carry(doc, null);
       this.setStatus('error', 'remote-apply-failed', result.reason.slice(0, 200));
       return;
     }
 
-    if (this.statusState.snapshot().reason?.code === 'remote-apply-failed')
+    if (this.statusState.snapshot().reason?.code === 'remote-apply-failed') {
       this.setStatus(this.reconnecting ? 'disconnected' : 'ready');
-    this.#carry.carry(doc, hold);
+    }
+
     this.notifySelections();
   }
 

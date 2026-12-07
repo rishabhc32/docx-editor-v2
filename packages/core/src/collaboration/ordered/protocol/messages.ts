@@ -33,7 +33,7 @@ export const ORDERED_PROTOCOL_LIMITS = Object.freeze({
   presenceValue: 256,
   /** UTF-16 units of a room name, a code version, a paragraph id. */
   name: 256,
-  /** UTF-16 units of the Word file's location. */
+  /** UTF-16 units of the room's file location. */
   location: 2048,
   /** UTF-16 units of a refusal's detail. */
   detail: 1024,
@@ -64,12 +64,12 @@ export interface OrderedPresenceState {
 
 // ---- client to room ----
 
-/** The first message: which room, which Word file, the last order number held, the code. @public */
+/** The first message: which room, which file, the last order number held, the code. @public */
 export interface OrderedHelloMessage {
   readonly v: typeof ORDERED_PROTOCOL_VERSION;
   readonly type: 'hello';
   readonly room: string;
-  /** The Word file number the client's copy was built from. */
+  /** The room's file number the client's copy was built from. */
   readonly file: number;
   /**
    * The last order number the client holds that the room saved; 0 for none. The room sends
@@ -115,7 +115,7 @@ export type OrderedClientMessage =
 // ---- room to client ----
 
 /**
- * The answer to `hello`: the Word file, the changes after the client's last order number (the
+ * The answer to `hello`: the room's file, the changes after the client's last order number (the
  * first part; more follow in `changes` frames), the current order number and the last saved one.
  *
  * @public
@@ -124,7 +124,7 @@ export interface OrderedWelcomeMessage {
   readonly v: typeof ORDERED_PROTOCOL_VERSION;
   readonly type: 'welcome';
   readonly file: number;
-  /** Where the client reads the Word file: an `http(s)` URL or a path on the host. */
+  /** Where the client reads the room's file: an `http(s)` URL or a path on the host. */
   readonly location: string;
   /** The room's current order number. */
   readonly n: number;
@@ -185,7 +185,7 @@ export interface OrderedServerPresenceMessage {
  * Why a client must load again.
  *
  * - `version`: the client's protocol or code version is not the room's.
- * - `file`: the room moved to another Word file.
+ * - `file`: the room moved to another file.
  * - `protocol`: the client sent a frame the room cannot read.
  * - `closed`: the room closed.
  * - `writer`: another server process took the room.
@@ -197,7 +197,7 @@ export interface OrderedServerPresenceMessage {
 export type OrderedReloadReason = 'version' | 'file' | 'protocol' | 'closed' | 'writer' | 'slow';
 
 /**
- * Load again from the Word file. The client keeps a copy of its unsent changes for the host.
+ * Load again from the room's file. The client keeps a copy of its unsent changes for the host.
  *
  * @public
  */

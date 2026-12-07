@@ -13,7 +13,20 @@ import { loadOrderedPackage } from '../load/load.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import type { OrderedDocument } from '../model/types.ts';
 import { withUndoRecord } from '../model/undo-record.ts';
-import { addressOf, apply, at, BODY, EDIT, load, opens, textOf } from './change-apply-fixture.ts';
+import { openOrderedWordFile } from '../client/open.ts';
+import {
+  addressOf,
+  APPLY_FILE,
+  apply,
+  at,
+  BODY,
+  DIRECT,
+  EDIT,
+  load,
+  opens,
+  textOf,
+} from './change-apply-fixture.ts';
+import { checkFold, folded, mediaStore } from './fold-check.ts';
 import { seededRandom } from './random.ts';
 import { sessionDocument } from './sessions/fixture.ts';
 import { randomChange, type Who } from './sessions/random-change.ts';
@@ -185,5 +198,40 @@ describe('the card of one suggestion', () => {
     );
     expect(orderedCardOf(fresh, 'S:olga:2.1')?.suggestions).toEqual(['S:olga:2.1']);
     expectSameCards(fresh, 'new table');
+  });
+  test("one person's run of several suggestions inside another person's insertion joins it", () => {
+    // A room opened from a Word file reads one paste's words and its paragraph mark as two
+    // suggestions (each its own `w:id`): one person's run of insertions is one run (join 3)
+    const doc = load();
+    const words = { kind: 'insert', ...EDIT, place: at(doc, 0, 0), text: 'Ben words ' } as const;
+    apply(doc, 'ben:1', words, 'Ben');
+    apply(doc, 'olga:1', { kind: 'insert', ...EDIT, place: at(doc, 0, 3), text: 'x' }, 'Olga');
+    apply(doc, 'olga:2', { kind: 'split', ...EDIT, place: at(doc, 0, 4) }, 'Olga');
+    const card = ['S:ben:1.1', 'S:olga:1.1', 'S:olga:2.1'];
+    for (const id of card) {
+      expect(orderedCardOf(doc, id)?.suggestions).toEqual(card);
+    }
+
+    expectSameCards(doc, 'a run of two suggestions');
+  });
+  test("a deletion of a person's own new words joins no card by how those words split", async () => {
+    // Olive's new address for the link, kept by a fold; her second one changes her own new copy
+    const opened = openOrderedWordFile(APPLY_FILE, { file: 1 });
+    const blobs = mediaStore(opened.base);
+    const href = 'https://example.com/new';
+    const linkAt = (doc: OrderedDocument, k: number) => addressOf(opens(doc, 'hyperlink')[k]!);
+    const first = { kind: 'link-target', ...EDIT, link: linkAt(opened.document, 0), href } as const;
+    apply(opened.document, 'olive:1', first, 'Olive');
+    const { document: doc, base } = await folded(opened.document, opened.base, 2);
+    apply(doc, 'olive:2', { kind: 'link-target', ...EDIT, link: linkAt(doc, 1), href }, 'Olive');
+    expect(textOf(doc, 1)).toBe('See the termsthe terms.');
+    // Her direct deletion of "term" in her new copy leaves it in two units: neither is an
+    // insertion beside the deletion, so her suggestion stays one card
+    const term = { kind: 'delete', ...DIRECT, from: at(doc, 1, 17), to: at(doc, 1, 21) } as const;
+    apply(doc, 'olive:3', term, 'Olive');
+    expect(textOf(doc, 1)).toBe('See the termsthe s.');
+    expect(orderedCardOf(doc, 'S:olive:1.1')?.suggestions).toEqual(['S:olive:1.1']);
+    expectSameCards(doc, 'a new copy in two units');
+    await checkFold(doc, base, blobs, 'a new copy in two units');
   });
 });

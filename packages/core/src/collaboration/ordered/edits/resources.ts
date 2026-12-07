@@ -84,6 +84,12 @@ export function resourceFor(ctx: Ctx, key: string, suggestion: string): OrderedR
   return found;
 }
 
+/** Whether a link's address is one `sanitizeHref` keeps as it is. */
+function isSafeLinkAddress(href: string): boolean {
+  const projection = sanitizeHref(href);
+  return projection.ok && projection.href === href;
+}
+
 /**
  * A relationship from a story part (the edit's own by default) to a resource the same
  * suggestion added, or for a link to an address that `sanitizeHref` keeps as it is.
@@ -105,9 +111,9 @@ export function addRelationship(
   } else {
     // Only a link's address points outside: never a picture's, which Word loads when it opens
     // the file (design D18)
-    const projection = sanitizeHref(target.external);
-    if (type !== 'hyperlink' || !projection.ok || projection.href !== target.external)
+    if (type !== 'hyperlink' || !isSafeLinkAddress(target.external)) {
       throw new OrderedRefusal('invalid-edit', 'only a safe link address points outside');
+    }
   }
 
   return addRelationshipResource(ctx, ctx.ids.resource(), suggestion, owner, type, target);
@@ -346,17 +352,34 @@ export function addStyleElement(
   suggestion: string,
   element: OoxmlElement
 ): OrderedStyleResource {
+  const resource = styleElementResource(ctx.ids.resource(), suggestion, element);
+  if (resource === null) {
+    throw new OrderedRefusal('invalid-edit', 'a pasted style needs an id and a known type');
+  }
+
+  addOrderedResource(ctx.doc, resource);
+  return resource;
+}
+
+/** A whole `w:style` as a style resource; null with no id or no known type. */
+function styleElementResource(
+  key: string,
+  suggestion: string,
+  element: OoxmlElement
+): OrderedStyleResource | null {
   const attribute = (name: string) => element.attributes.find((a) => a.localName === name)?.value;
   const styleId = attribute('styleId');
   const type = attribute('type') ?? 'paragraph';
-  if (styleId === undefined || (type !== 'paragraph' && type !== 'character' && type !== 'table'))
-    throw new OrderedRefusal('invalid-edit', 'a pasted style needs an id and a known type');
+  if (styleId === undefined || (type !== 'paragraph' && type !== 'character' && type !== 'table')) {
+    return null;
+  }
+
   const basedOn = childValue(element, 'basedOn');
   const next = childValue(element, 'next');
   const link = childValue(element, 'link');
-  const resource: OrderedStyleResource = {
+  return {
     kind: 'style',
-    key: ctx.ids.resource(),
+    key,
     suggestion,
     styleId,
     type,
@@ -368,6 +391,4 @@ export function addStyleElement(
     run: [],
     element,
   };
-  addOrderedResource(ctx.doc, resource);
-  return resource;
 }

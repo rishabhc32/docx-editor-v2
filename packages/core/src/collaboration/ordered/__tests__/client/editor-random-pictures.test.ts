@@ -6,16 +6,13 @@
 // client's named reasons.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import {
-  validateRasterHeader,
-  type ImageDecodePort,
-} from '../../../../store/package/image-resources.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import { seededRandom } from '../random.ts';
 import { docx, MATRIX_EXTRAS, p, pictureRun, RED_PNG, t } from '../word-fixtures.ts';
 import {
   caretAt,
   closeAll,
+  decodePort,
   editorTexts,
   join,
   localRoom,
@@ -39,14 +36,6 @@ const FILE = docx(
 const GIF = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'), (c) =>
   c.charCodeAt(0)
 );
-
-const decodePort = (): ImageDecodePort => ({
-  async decode(bytes, mime) {
-    const header = validateRasterHeader(bytes, mime);
-    if (!header) throw new Error('not an image');
-    return { pixelWidth: header.pixelWidth, pixelHeight: header.pixelHeight, dpiX: 96, dpiY: 96 };
-  },
-});
 
 /** Reasons a refusal may have in a random session: each names a real conflict. */
 const NAMED = new Set([

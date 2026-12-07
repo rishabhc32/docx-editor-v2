@@ -1,0 +1,16 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The organiser's value, typing or paste over a control's prompt that held part of a file's pending move took the room's change and dropped that half of the move with the prompt, so a reject lost the move's range and a reopen wrote another. A person's paste over a prompt in a bookmark landed after the bookmark's end in the editor alone, where the room kept it inside.",
+  "after": "The room refuses, for every person, content in place of a prompt that holds part of a pending move, until the move is decided; a party's change gets the same verdict as before. The engine lands a paste over a prompt inside a bookmark around it, as the room does, and keeps the bookmark's markers outside a tracked paste.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. A client takes back a refused change as it already does for every refusal, and a replayed log refuses the same fill, so only a log that holds such a fill by the organiser replays differently.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-prompt-moves.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-bookmark-container-typing.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-paste-prompt-bookmark.test.ts",
+    "packages/core/src/editor/__tests__/control-prompt-bookmark-deletion.test.ts",
+    "packages/core/src/store/__tests__/bookmark-ops.test.ts"
+  ],
+  "changeset": "bookmarks-at-control-edges",
+  "migration": null
+}

@@ -16,6 +16,7 @@ import { packageOf } from '../word-fixtures.ts';
 import {
   BODY,
   FILE,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   type localRoom,
@@ -41,9 +42,7 @@ export function allChecked(room: PasteRoom, people: readonly Person[]): void {
 
 /** The room's saved file, with its media read from the room's storage. */
 export function savedFile(room: PasteRoom): OoxmlPackage {
-  const bytes = orderedPackageBytes(room.room.document, packageOf(FILE), {
-    blobs: (hash) => room.blob(hash),
-  });
+  const bytes = orderedPackageBytes(room.room.document, packageOf(FILE), roomMedia(room));
   const pkg = readOoxmlPackage(bytes);
   if (!pkg.ok) throw new Error('the saved file does not open');
   return pkg.package;

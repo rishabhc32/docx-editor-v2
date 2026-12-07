@@ -8,30 +8,25 @@ import {
   containerIsComplexScript,
   withComplexScriptCompanions,
 } from '../../store/store/complex-script-companions.ts';
-import {
-  declaredLockOf,
-  lockFlagsFromValue,
-  type ContentControlLockFlags,
-} from '../../store/store/tree-op-nodes.ts';
+import { isRangeEnd as isRangeEndNode } from '../../store/store/content-control-checkbox.ts';
 import type { OoxmlProperty } from '../../store/store/tree-op-types.ts';
-import { formattingPassesContentLock } from '../../store/store/content-lock-policy.ts';
-import { orderedViewParagraph } from './compose/compose.ts';
 import {
   ComposeContext,
   type OrderedViewChar,
   type OrderedViewParagraph,
 } from './compose/context.ts';
 import { keptLinkEdges } from './compose/kept-links.ts';
-import { containerPropertiesAfter } from './compose/properties.ts';
+import { ownItems, replacedPromptOf } from './compose/paragraph.ts';
 import {
   closesContainer,
   innermostSegment,
-  isControlSegment,
   openOfSegment,
   segmentsOf,
   sharedDepth,
 } from './containers.ts';
 import { currentFace, withoutPlaceholderStyle, type Ctx } from './edits/context.ts';
+import { refusesTyping } from './locked-content.ts';
+import { commentMarkerOf } from './model/comments.ts';
 import { isHidden, itemAt, pendingByOther } from './model/document.ts';
 import { insertItems, splitItem } from './model/mutations.ts';
 import { OrderedRefusal } from './model/refusal.ts';
@@ -41,14 +36,7 @@ import {
   type OrderedItem,
   type OrderedStory,
 } from './model/types.ts';
-import {
-  attributeOf,
-  childNamed,
-  isParagraphProperties,
-  isWml,
-  withChildren,
-} from './ooxml-nodes.ts';
-import { reachesTocField } from './toc-field-range.ts';
+import { attributeOf, isParagraphProperties, isWml, withChildren } from './ooxml-nodes.ts';
 
 /** Where new items go. */
 export interface Site {
@@ -117,7 +105,7 @@ export function firstItemOf(p: OrderedViewParagraph, pastBookmarks = false): Ord
 // ---- containers ----
 
 /** The containers two characters share, as the view names them. */
-function commonContainers(a: OrderedViewChar, b: OrderedViewChar): string {
+export function commonContainers(a: OrderedViewChar, b: OrderedViewChar): string {
   const outer = segmentsOf(a.containers);
   return outer.slice(0, sharedDepth(outer, segmentsOf(b.containers))).join('>');
 }
@@ -156,6 +144,50 @@ export function closeOf(
   for (let item = story.tree.next(open); item; item = story.tree.next(item))
     if (closesContainer(item, open, doc)) return item;
   throw new OrderedRefusal('malformed-story', `no close item for ${open.space}`);
+}
+
+/**
+ * The item a control's new words go before at its end (`end`: its close item, or the mark of its
+ * paragraph in a block control): the first of the range ends and discussion references that end
+ * its content, past the prompt units the words replace, as the engine writes a value before them
+ * so that a range over the content covers it (`withValueRun`). `end` when there are none.
+ */
+export function beforeEndMarkers(
+  doc: OrderedDocument,
+  story: OrderedStory,
+  end: OrderedItem
+): OrderedItem {
+  let before = end;
+  for (let at = story.tree.prev(end); at; at = story.tree.prev(at)) {
+    if (at.kind !== 'zero' && !isUnit(at)) {
+      break;
+    }
+
+    if (at.prompt === true || isHidden(doc, at)) {
+      continue;
+    }
+
+    if (!closesContent(at)) {
+      break;
+    }
+
+    before = at;
+  }
+
+  return before;
+}
+
+/**
+ * A range end or a discussion's reference: the markers the engine keeps after a control's value
+ * or prompt.
+ */
+export function closesContent(item: OrderedItem): boolean {
+  const node = item.node;
+  if (item.kind !== 'zero' || !node) {
+    return false;
+  }
+
+  return isRangeEndNode(node) || commentMarkerOf(node)?.marker === 'reference';
 }
 
 /**
@@ -400,7 +432,8 @@ export function siteAt(ctx: Ctx, p: OrderedViewParagraph, at: number, skipStruck
  * the prompt, in the face of the prompt's first words without the placeholder style, wherever
  * the caret is in it (the engine empties the prompt into its first run). The typed text replaces
  * the prompt; deleting the prompt does nothing (that skip is in `edits/text.ts`). Null when no
- * prompt is there.
+ * prompt is there. In a control's prompt that holds another control showing its own, inline or
+ * block, the outer prompt is replaced, as the engine replaces the outermost (`replacedPromptOf`).
  */
 export function promptSite(ctx: Ctx, p: OrderedViewParagraph, offset: number): Site | null {
   const at = [p.chars[offset], offset > 0 ? p.chars[offset - 1] : undefined].find(
@@ -410,7 +443,13 @@ export function promptSite(ctx: Ctx, p: OrderedViewParagraph, offset: number): S
     return null;
   }
 
-  const segment = innermostSegment(at.containers);
+  const open = replacedPromptOf(new ComposeContext(ctx.doc, ctx.story, {}), at.item);
+  if (!open) {
+    return null;
+  }
+
+  const block = open.token === 'sdtBlock';
+  const segment = block ? '' : `c:${open.space}`;
   const first = p.chars.find(
     (char) =>
       char.item.prompt === true &&
@@ -418,31 +457,71 @@ export function promptSite(ctx: Ctx, p: OrderedViewParagraph, offset: number): S
       innermostSegment(char.containers) === segment
   );
   const face = withoutPlaceholderStyle(currentFace(ctx, (first ?? at).item));
-  if (!isControlSegment(segment)) {
-    // A block control's prompt: after the paragraph's last prompt unit
-    const last = [...p.items]
+  if (block) {
+    // A block control's prompt: after the paragraph's last unit of it (a control inside it that
+    // goes with it keeps its own, `ownItems`), before the range ends among its units
+    const last = [...ownItems(p.items, open)]
       .reverse()
       .find((item) => item.prompt === true && item.kind !== 'mark');
-    if (!last) {
+    const next = last ? ctx.story.tree.next(last) : null;
+    if (!last || !next) {
       return null;
     }
 
+    const end = ctx.story.tree.prev(beforeEndMarkers(ctx.doc, ctx.story, next)) ?? last;
     return {
-      after: { item: last, offset: last.offset + Math.max(0, last.length - 1) },
+      after: { item: end, offset: end.offset + Math.max(0, end.length - 1) },
       before: null,
-      neighbour: undefined,
+      neighbour: first ?? at,
       face,
     };
   }
 
-  const open = openOfSegment(ctx.story, segment);
-
   // A control typing never enters keeps its prompt: text at its edge goes beside it
-  if (!open || open.kind !== 'open' || refusesTyping(ctx, open)) {
+  if (refusesTyping(ctx, open)) {
     return null;
   }
 
-  return { after: null, before: closeOf(ctx.story, open, ctx.doc), neighbour: undefined, face };
+  const close = closeOf(ctx.story, open, ctx.doc);
+  const before = beforeEndMarkers(ctx.doc, ctx.story, close);
+  return { after: null, before, neighbour: first ?? at, face };
+}
+
+/**
+ * Typing at an edge of the inline control the keyboard types in (the engine's `inside`): into
+ * it, after its last character or before its first, where rule 5 puts other text beside it.
+ */
+export function insideSite(
+  ctx: Ctx,
+  p: OrderedViewParagraph,
+  offset: number,
+  open: OrderedItem
+): Site | null {
+  const segment = `c:${open.space}`;
+  const holds = (char: OrderedViewChar | undefined): char is OrderedViewChar =>
+    char !== undefined && segmentsOf(char.containers).includes(segment);
+  const previous = offset > 0 ? p.chars[offset - 1] : undefined;
+  const next = p.chars[offset];
+
+  // Strictly inside it `siteAt` places the text in it; away from it (another person's edit took
+  // the caret out before this one arrived) beside it
+  if (holds(previous) === holds(next)) {
+    return null;
+  }
+
+  // At its end: right after its last character, or after a control inside it that ends there
+  if (holds(previous)) {
+    if (innermostSegment(previous.containers) !== segment) {
+      return { after: null, before: closeOf(ctx.story, open, ctx.doc), neighbour: previous };
+    }
+
+    const after = { item: previous.item, offset: previous.address.offset };
+    return { after, before: null, neighbour: previous, pastMarkers: true };
+  }
+
+  // At its start: before its first character, or before a control inside it that starts there
+  const first = next && innermostSegment(next.containers) === segment ? next.item : null;
+  return { after: null, before: first ?? ctx.story.tree.next(open), neighbour: next };
 }
 
 /** Where a paragraph break goes, and the inline containers it splits (outermost first). */
@@ -514,8 +593,9 @@ export function insertAtSite(ctx: Ctx, site: Site, items: readonly OrderedItem[]
     if (target.kind === 'text' && address.offset + 1 < target.offset + target.length)
       target = splitItem(doc, story, target, address.offset + 1)?.[0] ?? target;
     if (site.pastMarkers) {
-      // Past the rest of the character's run and past bookmark markers; nothing else
+      // Past the rest of its run, bookmark markers and the markers riding in its field; no more
       const run = target.run;
+      const field = `${target.space}|${target.offset}`;
       for (
         let next = story.tree.next(target);
         next &&
@@ -524,6 +604,7 @@ export function insertAtSite(ctx: Ctx, site: Site, items: readonly OrderedItem[]
         ((next.inRun === true && next.run === run) ||
           isBookmarkMarker(next) ||
           isFieldEnd(next) ||
+          next.fieldSlot?.field === field ||
           (site.pastRangeEnds === true && isRangeEnd(next)));
         next = story.tree.next(next)
       )
@@ -744,211 +825,4 @@ function coveredFields(ctx: Ctx, from: OrderedItem, to: OrderedItem): OrderedIte
   }
 
   return out;
-}
-
-// ---- content the engine keeps from edits ----
-
-/** A control's properties (`w:sdtPr`), or undefined. */
-function propertiesOf(open: OrderedItem): OoxmlElement | undefined {
-  const node = open.node;
-  return node && node.kind !== 'textValue' ? childNamed(node, 'sdtPr') : undefined;
-}
-
-/** A control whose content comes from custom XML (`w:dataBinding`). */
-function isBound(open: OrderedItem): boolean {
-  return propertiesOf(open)?.children.some((c) => isWml(c, 'dataBinding')) === true;
-}
-
-/** A block control that holds a table of contents (Word's gallery of that name). */
-export function isTableOfContents(open: OrderedItem): boolean {
-  const properties = propertiesOf(open);
-  const docPartObj = properties === undefined ? undefined : childNamed(properties, 'docPartObj');
-  const gallery = docPartObj === undefined ? undefined : childNamed(docPartObj, 'docPartGallery');
-  return gallery !== undefined && attributeOf(gallery, 'val') === 'Table of Contents';
-}
-
-/**
- * A control's own lock (`w:lock`) as it shows now: the file's, or the organiser's later change
- * of it (`control-property`), a record on the open item that compose writes.
- */
-function lockOf(ctx: Ctx, open: OrderedItem): ContentControlLockFlags {
-  const node = open.node;
-  if ((open.token !== 'sdt' && open.token !== 'sdtBlock') || !node || node.kind === 'textValue')
-    return lockFlagsFromValue(undefined);
-  if (open.props.length === 0) return declaredLockOf(node);
-  const compose = new ComposeContext(ctx.doc, ctx.story, {});
-  return declaredLockOf(withChildren(node, containerPropertiesAfter(compose, open, node.children)));
-}
-
-/** A control whose lock keeps its content from edits (`contentLocked`, `sdtContentLocked`). */
-const contentLocked = (ctx: Ctx) => (open: OrderedItem) => lockOf(ctx, open).content;
-
-/** The inline controls a view character sits in that `kept` names, by their segments. */
-function keptControls(char: OrderedViewChar | undefined, kept: (segment: string) => boolean) {
-  if (!char) {
-    return [];
-  }
-
-  return segmentsOf(char.containers).filter(
-    (segment) => isControlSegment(segment) && kept(segment)
-  );
-}
-
-/**
- * Whether an edit of view characters `[start, end)` (a caret when they are equal) reaches inside
- * an inline control `kept` names: a character in it, or a caret with it on both sides. At its
- * edges a caret is outside it (placement rules 1 and 5).
- */
-function reachesInside(
-  ctx: Ctx,
-  p: OrderedViewParagraph,
-  start: number,
-  end: number,
-  kept: (open: OrderedItem) => boolean
-): boolean {
-  // Each control once, however many characters of a long range sit in it
-  const known = new Map<string, boolean>();
-  const isKept = (segment: string): boolean => {
-    let answer = known.get(segment);
-    if (answer === undefined) {
-      const open = openOfSegment(ctx.story, segment);
-      answer = open !== null && kept(open);
-      known.set(segment, answer);
-    }
-
-    return answer;
-  };
-  if (end > start)
-    return p.chars.slice(start, end).some((char) => keptControls(char, isKept).length > 0);
-  const before = keptControls(p.chars[start - 1], isKept);
-  return before.length > 0 && keptControls(p.chars[start], isKept).some((c) => before.includes(c));
-}
-
-const LOCKED = 'the content of a content-locked control';
-
-/**
- * Refuse a change inside block containers (a paragraph's, or the ones around a table) when one
- * of them is a control whose lock keeps its content (`locked`).
- */
-export function refuseLockedBlocks(ctx: Ctx, blocks: readonly OrderedItem[]): void {
-  if (blocks.some(contentLocked(ctx))) throw new OrderedRefusal('locked', LOCKED);
-}
-
-/**
- * Refuse a change of `items` (a row's, a table's, a paragraph's) when a control among them that
- * shows keeps its content, or, when the change removes them (`removes`), when a control among
- * them may not be removed (`sdtLocked`, `sdtContentLocked`).
- */
-export function refuseLockedWithin(
-  ctx: Ctx,
-  items: readonly OrderedItem[],
-  removes: boolean
-): void {
-  for (const item of items) {
-    if (item.kind !== 'open' || isHidden(ctx.doc, item)) continue;
-    const lock = lockOf(ctx, item);
-    if (lock.content) throw new OrderedRefusal('locked', LOCKED);
-    if (removes && lock.wrapper)
-      throw new OrderedRefusal('locked', 'a control that may not be removed');
-  }
-}
-
-/** The shown paragraph that holds an item (a mark, a unit, a container's edge), as drawn now. */
-function paragraphOfItem(ctx: Ctx, item: OrderedItem): OrderedViewParagraph | null {
-  const p = orderedViewParagraph(ctx.doc, ctx.story.name, ctx.story.tree.before(item).marks);
-  return p && (p.mark === item || p.items.includes(item)) ? p : null;
-}
-
-/**
- * Refuse a change of one item when a control around it keeps its content: a paragraph's mark (a
- * section break), an object (a picture's size, an equation), a note reference (a conversion), a
- * link's open item (its target). For a container's open item only the controls around it count,
- * as the engine asks a node's enclosing controls.
- */
-export function refuseLockedAt(ctx: Ctx, item: OrderedItem): void {
-  const p = paragraphOfItem(ctx, item);
-  if (!p) return;
-  refuseLockedBlocks(ctx, p.blocks);
-  if (item.kind === 'mark') return;
-  const own = `${item.token === 'hyperlink' ? 'h' : 'c'}:${item.space}`;
-  const char = p.chars.find((c) =>
-    item.kind === 'open' ? segmentsOf(c.containers).includes(own) : c.item === item
-  );
-  if (!char) {
-    return;
-  }
-
-  const segments = segmentsOf(char.containers);
-  const around = item.kind === 'open' ? segments.slice(0, segments.indexOf(own)) : segments;
-  const locked = contentLocked(ctx);
-  for (const segment of around) {
-    const open = isControlSegment(segment) ? openOfSegment(ctx.story, segment) : null;
-    if (open && locked(open)) {
-      throw new OrderedRefusal('locked', LOCKED);
-    }
-  }
-}
-
-/**
- * Refuse a change of the table a paragraph is in (a row, a column, a cell's properties) when a
- * control around the table keeps its content. The engine's own op on the table meets the
- * controls in it.
- */
-export function refuseLockedTable(ctx: Ctx, p: OrderedViewParagraph): void {
-  const table = p.blocks.map((block) => block.token).lastIndexOf('tbl');
-  refuseLockedBlocks(ctx, table < 0 ? p.blocks : p.blocks.slice(0, table));
-}
-
-/**
- * Refuse an edit of view characters `[start, end)` (a caret when they are equal) whose content a
- * control's lock keeps (ECMA-376 Part 1 §17.5.2.23, the engine's `locked`): the paragraph is in a
- * `contentLocked` or `sdtContentLocked` block control, or the edit reaches inside such an inline
- * control. A lock holds for the controls inside the control too (`resolveContentControlLock`).
- * At an inline control's edge, typed text goes beside it (`promptSite` never enters it).
- */
-export function refuseContentLock(
-  ctx: Ctx,
-  p: OrderedViewParagraph,
-  start: number,
-  end: number
-): void {
-  refuseLockedBlocks(ctx, p.blocks);
-  if (reachesInside(ctx, p, start, end, contentLocked(ctx)))
-    throw new OrderedRefusal('locked', LOCKED);
-}
-
-/**
- * Whether a format of `properties` passes a content lock: a direct format that the room's policy
- * lets past it, as the engine lets an untracked restyle (`restylePassesContentLock`). A suggested
- * format stays refused, as the engine refuses a tracked restyle there.
- */
-export function formatPassesContentLock(ctx: Ctx, properties: readonly OoxmlProperty[]): boolean {
-  return ctx.direct && formattingPassesContentLock(properties, ctx.contentLockPolicy);
-}
-
-/** Whether typing never enters a control (the engine's `refusesTypedContent`): bound or locked. */
-function refusesTyping(ctx: Ctx, open: OrderedItem): boolean {
-  return isBound(open) || lockOf(ctx, open).content;
-}
-
-/**
- * Refuse an edit of view characters `[start, end)` (a caret when they are equal) that reaches
- * content the engine keeps from edits: a table of contents, a bound control's content, a locked
- * control's content. A format names its `properties`: a locked control's content may then take
- * it (`formatPassesContentLock`).
- */
-export function refuseLocked(
-  ctx: Ctx,
-  p: OrderedViewParagraph,
-  start: number,
-  end: number,
-  properties?: readonly OoxmlProperty[]
-): void {
-  const toc = p.blocks.find(isTableOfContents);
-  if (toc && reachesTocField(ctx, toc, p, start, end))
-    throw new OrderedRefusal('not-covered', 'a table of contents result is generated');
-  if (reachesInside(ctx, p, start, end, isBound))
-    throw new OrderedRefusal('not-covered', 'a control bound to custom XML');
-  if (properties === undefined || !formatPassesContentLock(ctx, properties))
-    refuseContentLock(ctx, p, start, end);
 }

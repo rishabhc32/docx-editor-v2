@@ -4,8 +4,13 @@
 import type { OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.ts';
 import { sectionFurnitureChildren } from '../../../store/package/hf-lifecycle.ts';
 import { sectionChildrenWithNoteProperties } from '../../../store/package/note-lifecycle-props.ts';
+import { restoredSectionProperties } from '../../../store/store/revision-property-records.ts';
 import { cloneWithNewIds } from '../../../store/store/tree-op-nodes.ts';
-import { sectionRecordChildren } from '../../../store/store/tree-op-section-record.ts';
+import {
+  sameSectionProperties,
+  sectionRecordChildren,
+  withSectionChangeRecord,
+} from '../../../store/store/tree-op-section-record.ts';
 import {
   applySetSectionProperties,
   defaultSectionChildren,
@@ -13,7 +18,8 @@ import {
 } from '../../../store/store/tree-op-section.ts';
 import { bodySectionOf, metricsOfSection } from '../../../store/store/tree-op-section-address.ts';
 import { build } from '../../../store/store/tree-op-tracked.ts';
-import { isHidden, statusOf } from '../model/document.ts';
+import type { RevisionAttributionInput } from '../../../store/store/tree-op-types.ts';
+import { isHidden, isPending, statusOf } from '../model/document.ts';
 import { REVISION_ROLE } from '../model/revision-ids.ts';
 import type { OrderedSectionOp, OrderedSectionRecord } from '../model/sections.ts';
 import type {
@@ -26,6 +32,7 @@ import {
   asWml,
   attributeOf,
   childWhere,
+  firstElement,
   isParagraphProperties,
   isWml,
   relationshipIdAttribute,
@@ -34,7 +41,15 @@ import {
 } from '../ooxml-nodes.ts';
 import type { ComposeContext, DrawnTakeover } from './context.ts';
 import { withStoryBlocks } from './paragraph-ops.ts';
-import { acceptedAndPending, aroundPending, fileRecordAlone, noteTakeover } from './properties.ts';
+import {
+  acceptedAndPending,
+  fileRecordAlone,
+  fromFirstPending,
+  madeOverDrawn,
+  madeOverRejected,
+  madeOverWhere,
+  noteTakeover,
+} from './properties.ts';
 
 type SectionRecord = OrderedElementRecord | OrderedSectionRecord;
 
@@ -48,17 +63,12 @@ export function sectionRecordsOf(item: OrderedItem): SectionRecord[] {
 
 const newSection = (mint: () => string): OoxmlElement => build(mint(), 'generic', 'sectPr', [], []);
 
-/** The references, then the properties a record gives (a file's `w:sectPrChange` record). */
-function withRecordedElement(
-  current: OoxmlElement | null,
-  record: OrderedElementRecord,
-  mint: () => string
-) {
-  const given = (record.element?.children ?? []).filter(
+/** `section`'s references, then the properties `element` gives (a file's `w:sectPrChange`). */
+function withRecordedElement(section: OoxmlElement, element: OoxmlElement | null): OoxmlElement {
+  const given = (element?.children ?? []).filter(
     (c) => !isReference(c) && !isWml(c, 'sectPrChange')
   );
-  const base = current ?? newSection(mint);
-  return withChildren(base, [...base.children.filter(isReference), ...given]);
+  return withChildren(section, [...section.children.filter(isReference), ...given]);
 }
 
 /** A section with its reference of one kind and variant set to `id`, or removed. */
@@ -132,14 +142,83 @@ function applySectionOp(
   }
 }
 
+/**
+ * Whether the engine's write for a press by `revision`'s author leaves the section as it shows
+ * (`section`, with any change record): the section has every value the press sets, and the
+ * engine's tracked write records nothing for it (`withSectionChangeRecord`). Word records none
+ * either.
+ */
+export function sectionOpKeeps(
+  ctx: ComposeContext,
+  section: OoxmlElement | null,
+  op: OrderedSectionOp,
+  revision: RevisionAttributionInput
+): boolean {
+  const prior = section?.children ?? [];
+  const after = withSectionChangeRecord({
+    prior,
+    next: applySectionOp(ctx, section, op)?.children ?? [],
+    revision,
+    mint: ctx.mint,
+    nextRevisionId: ctx.mint,
+  });
+  const record = (children: readonly OoxmlNode[]) => children.find((c) => isWml(c, 'sectPrChange'));
+  return sameSectionProperties(after, prior) && record(after) === record(prior);
+}
+
 function applyRecord(
   ctx: ComposeContext,
   section: OoxmlElement | null,
   record: SectionRecord
 ): OoxmlElement | null {
   return record.kind === 'element'
-    ? withRecordedElement(section, record, ctx.mint)
+    ? withRecordedElement(section ?? newSection(ctx.mint), record.element)
     : applySectionOp(ctx, section, record.op);
+}
+
+/**
+ * A tracked write of the room's whose suggestion is rejected, or drawn so, and a direct write
+ * made over one (`over`): Word keeps one record for both, so its reject takes them together. A
+ * direct edit's suggestion turns rejected when its author takes it back (`revert`), as the
+ * editor's undo, which takes the write away exactly.
+ */
+function isRejectedWrite(
+  ctx: ComposeContext,
+  record: SectionRecord,
+  records: readonly SectionRecord[]
+): boolean {
+  if (record.kind !== 'sectionOp' || record.untracked === true || record.keptOnReject === true) {
+    return false;
+  }
+
+  if (ctx.doc.suggestions.get(record.suggestion)?.direct === true) {
+    return (
+      statusOf(ctx.doc, record.suggestion) === 'accepted' && madeOverRejected(ctx, record, records)
+    );
+  }
+
+  return ctx.rejectedOrDrawnSo(record.suggestion);
+}
+
+/**
+ * A decided record on the section. A rejected write leaves the section as Word and the engine
+ * reject its `w:sectPrChange`: the properties the record states laid back over the write
+ * (`restoredSectionProperties`), without the default values the section stated. So a reject
+ * gives what the reject of a fold of the record gives.
+ */
+function applyDecided(
+  ctx: ComposeContext,
+  section: OoxmlElement | null,
+  record: SectionRecord,
+  records: readonly SectionRecord[]
+): OoxmlElement | null {
+  const written = applyRecord(ctx, section, record);
+  if (written === null || !isRejectedWrite(ctx, record, records)) {
+    return written;
+  }
+
+  const recorded = sectionRecordChildren(section?.children ?? [], written.children, ctx.mint);
+  return withChildren(written, restoredSectionProperties(written.children, recorded));
 }
 
 /** Ids a composed section takes: a function of its holder, so a compose again keeps them. */
@@ -163,7 +242,8 @@ function withoutSectionRecord(base: OoxmlElement | null): OoxmlElement | null {
  * with one `w:sectPrChange` holding the section before them, under the latest pending author,
  * as Word keeps one change record for each section (ECMA-376 Part 1, §17.13.5.32) and the
  * engine's tracked section writes record it (`sectionRecordChildren`). A file's own record alone
- * is written back as the file had it.
+ * is written back as the file had it. A rejected write leaves the section as Word's reject of its
+ * record does (`applyDecided`).
  */
 export function sectionAfter(
   ctx: ComposeContext,
@@ -173,29 +253,54 @@ export function sectionAfter(
   const records = sectionRecordsOf(holder);
   if (records.length === 0) return base;
 
-  // A write Word makes untracked shows as a decided one, pending or rejected
+  // A write Word makes untracked shows as a decided one: a break's own section on its author's
+  // new mark while pending, the type it gives the next section pending or rejected
+  const untracked = (r: SectionRecord) => r.kind === 'sectionOp' && r.untracked === true;
   const kept = (r: SectionRecord) => r.kind === 'sectionOp' && r.keptOnReject === true;
   const shown = acceptedAndPending(
     ctx,
     records.filter((r) => !kept(r))
   );
-  const accepted = [...records.filter(kept), ...shown.accepted].sort((a, b) => a.seq - b.seq);
-  const pending = shown.pending;
-  const [earlier, later] = aroundPending(accepted, pending);
+  const acceptedNow = shown.accepted.filter((r) => !madeOverRejected(ctx, r, records));
+  const accepted = [
+    ...records.filter(kept),
+    ...shown.pending.filter(untracked),
+    ...acceptedNow,
+  ].sort((a, b) => a.seq - b.seq);
+  const pending = shown.pending.filter((r) => !untracked(r));
+  const rejected = records.filter((r) => isRejectedWrite(ctx, r, records));
+  const decided = [...accepted, ...rejected].sort((a, b) => a.seq - b.seq);
+  const [earlier, drawn] = fromFirstPending(decided, pending);
   let section = withoutSectionRecord(base);
-  for (const record of earlier) section = applyRecord(ctx, section, record);
-  const prior = section?.children ?? [];
+  for (const record of earlier) {
+    section = applyDecided(ctx, section, record, records);
+  }
+
+  // A change record holds the section before the tracked writes; a file's record that stands
+  // holds it as the file states it, as the engine keeps a standing record
+  // (`withSectionChangeRecord`). Every write Word makes untracked goes under either, a later one
+  // too: no reject takes those away
+  const standing = pending.find(
+    (r): r is OrderedElementRecord => r.kind === 'element' && r.fileRecord !== undefined
+  )?.fileRecord;
+  let held = (standing && firstElement(standing)) ?? section;
+  for (const record of drawn.filter(untracked)) {
+    held = applyDecided(ctx, held, record, records);
+  }
+
+  const prior = held?.children ?? [];
   const taken: DrawnTakeover[] = [];
-  for (const record of pending) {
+  for (const record of drawn) {
     const before = section?.children ?? [];
-    section = applyRecord(ctx, section, record);
+    section = pending.includes(record)
+      ? applyRecord(ctx, section, record)
+      : applyDecided(ctx, section, record, records);
     noteTakeover(ctx, taken, record, before, section?.children ?? []);
   }
 
-  for (const record of later) section = applyRecord(ctx, section, record);
   if (section === null) return null;
-  const fileRecord = fileRecordAlone(accepted, pending);
-  const latest = pending.filter((r) => !(r.kind === 'sectionOp' && r.untracked === true)).at(-1);
+  const fileRecord = fileRecordAlone(ctx.doc, accepted, pending);
+  const latest = pending.at(-1);
   const ids = holderIds(holder);
   let children = section.children.filter((c) => !isWml(c, 'sectPrChange'));
   if (fileRecord) children = [...children, fileRecord];
@@ -210,35 +315,49 @@ export function sectionAfter(
     children = [...children, record];
   }
 
-  const drawn = cloneWithNewIds(withChildren(section, children), ids) as OoxmlElement;
-  ctx.keepTakeovers(drawn.children, taken);
-  return drawn;
+  const written = cloneWithNewIds(withChildren(section, children), ids) as OoxmlElement;
+  ctx.keepTakeovers(written.children, taken, madeOverDrawn(drawn));
+  return written;
 }
 
 /**
  * The section a holder shows without its pending tracked writes: `base` under its decided
- * records and the untracked ones still pending, in the order changes made them. An untracked
- * record has no change record to take back (a break's own section on its author's new mark, a
- * type Word writes untracked), so the section shows it as it is. What a section break's copy
- * takes as its own: the engine copies the section as it shows, and the pending tracked writes
- * go with the copy under their own suggestions.
+ * records and the untracked ones still pending, in the order changes made them, but a direct one
+ * made over a pending record, which Word's change record holds with it. An untracked record has
+ * no change record to take back (a break's own section on its author's new mark, a type Word
+ * writes untracked), so the section shows it as it is. What a section break's copy takes as its
+ * own: the engine copies the section as it shows, and the pending tracked writes, with the direct
+ * ones made over them, go with the copy under their own suggestions.
  */
 export function sectionWithoutPendingWrites(
   ctx: ComposeContext,
   holder: OrderedItem,
   base: OoxmlElement | null
 ): OoxmlElement | null {
+  const records = sectionRecordsOf(holder);
+  const held = (suggestion: string) =>
+    ctx.rejectedOrDrawnSo(suggestion) || isPending(ctx.doc, suggestion);
   const shown = (r: SectionRecord): boolean => {
     const status = statusOf(ctx.doc, r.suggestion);
-    if (r.kind === 'sectionOp' && r.keptOnReject === true) return true;
-    if (r.kind === 'sectionOp' && r.untracked === true) return status === 'pending';
-    return status === 'accepted';
+    if (r.kind === 'sectionOp' && r.keptOnReject === true) {
+      return true;
+    }
+
+    if (r.kind === 'sectionOp' && r.untracked === true) {
+      return status === 'pending';
+    }
+
+    if (status === 'accepted' && !madeOverWhere(r, records, held)) {
+      return true;
+    }
+
+    return isRejectedWrite(ctx, r, records);
   };
   let section = withoutSectionRecord(base);
-  const records = sectionRecordsOf(holder)
-    .filter(shown)
-    .sort((a, b) => a.seq - b.seq);
-  for (const record of records) section = applyRecord(ctx, section, record);
+  for (const record of records.filter(shown).sort((a, b) => a.seq - b.seq)) {
+    section = applyDecided(ctx, section, record, records);
+  }
+
   return section;
 }
 
@@ -260,6 +379,31 @@ export function sectionPropertiesOf(item: OrderedItem): OoxmlElement | null {
   if (!node || node.kind === 'textValue') return null;
   if (item.kind === 'zero') return item.block === true ? asWml(node, 'sectPr') : null;
   return item.kind === 'mark' ? markSection(item) : null;
+}
+
+/** An item that holds a section (`sectionPropertiesOf`) with `section` as its own. */
+export function withOwnSection(item: OrderedItem, section: OoxmlElement): OrderedItem {
+  if (item.kind !== 'mark') {
+    return { ...item, node: section };
+  }
+
+  const shell = item.node;
+  if (!shell || shell.kind === 'textValue') {
+    return item;
+  }
+
+  const pPr = childWhere(shell, isParagraphProperties);
+  if (!pPr) {
+    return item;
+  }
+
+  const swap = (n: OoxmlNode): OoxmlNode => (isWml(n, 'sectPr') ? section : n);
+  const nextPPr = withChildren(pPr, pPr.children.map(swap));
+  const node = withChildren(
+    shell,
+    shell.children.map((c) => (c === pPr ? nextPPr : c))
+  );
+  return { ...item, node };
 }
 
 /**

@@ -93,6 +93,27 @@ describe('materializeGlossaryPlaceholders', () => {
     expect((xml.match(/<w:p>/g) ?? []).length + (xml.match(/<w:p /g) ?? []).length).toBe(3);
   });
 
+  test("a block's bookmark and a marker of a comment the file does not hold stay in the glossary", () => {
+    const marks =
+      '<w:bookmarkStart w:id="0" w:name="block"/><w:bookmarkEnd w:id="0"/>' +
+      '<w:commentRangeStart w:id="9"/><w:commentRangeEnd w:id="9"/><w:r><w:commentReference w:id="9"/></w:r>';
+    const glossary =
+      `<w:glossaryDocument xmlns:w="${W}"><w:docParts>` +
+      docPart(
+        'Marked',
+        `<w:p><w:r><w:t>Pick </w:t></w:r>${marks}<w:r><w:t>one.</w:t></w:r></w:p>`
+      ) +
+      '</w:docParts></w:glossaryDocument>';
+    const { pkg, main } = open(
+      '<w:p><w:sdt><w:sdtPr><w:id w:val="7"/><w:placeholder><w:docPart w:val="Marked"/></w:placeholder>' +
+        '<w:text/></w:sdtPr><w:sdtContent/></w:sdt></w:p><w:sectPr/>',
+      glossary
+    );
+    const xml = serializeOoxmlPart(materializeGlossaryPlaceholders(pkg, main));
+    expect(xml).toContain('<w:t xml:space="preserve">Pick </w:t></w:r><w:r><w:t>one.</w:t>');
+    expect(xml).not.toMatch(/bookmark|comment/);
+  });
+
   test('a filled control, a checkbox, and a picture are left exactly as they were', () => {
     const { pkg, main } = open(
       '<w:p><w:sdt><w:sdtPr><w:id w:val="1"/><w:placeholder><w:docPart w:val="DefaultPlaceholder_Date"/></w:placeholder><w:date/></w:sdtPr>' +

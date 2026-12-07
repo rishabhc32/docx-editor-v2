@@ -5,29 +5,40 @@ import type { OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.
 import { keepsPropertyChildren } from '../../../store/store/tree-op-properties.ts';
 import type { OrderedViewChar, OrderedViewParagraph } from '../compose/context.ts';
 import { faceWithProperties } from '../compose/properties.ts';
-import { createOrderedItem, insertedPending, itemAt, madeBy, statusOf } from '../model/document.ts';
+import { refuseFieldInField } from '../field-depth.ts';
+import {
+  createOrderedItem,
+  inserter,
+  insertedPending,
+  itemAt,
+  madeBy,
+  statusOf,
+} from '../model/document.ts';
 import { isolateUnits, nextSeq, recordAdded, relabel, replaceItems } from '../model/mutations.ts';
-import type {
-  OrderedFieldPiece,
-  OrderedFormatRecord,
-  OrderedFormatWrite,
-  OrderedItem,
-  OrderedItemLabels,
-  OrderedPropertyRecord,
-  OrderedStory,
-  OrderedSuggestion,
-  OrderedUnitRange,
+import { takenFrom, withTakenFrom } from '../model/takeovers.ts';
+import {
+  holdsRunFormat,
+  type OrderedFieldPiece,
+  type OrderedFormatRecord,
+  type OrderedFormatWrite,
+  type OrderedItem,
+  type OrderedItemLabels,
+  type OrderedPropertyRecord,
+  type OrderedStory,
+  type OrderedSuggestion,
+  type OrderedUnitRange,
 } from '../model/types.ts';
-import { isWml, withChildren } from '../ooxml-nodes.ts';
+import { childNamed, isWml, withChildren } from '../ooxml-nodes.ts';
 import {
   inRunMarkers,
   insertAtSite,
+  insideSite,
   promptSite,
-  refuseLocked,
   siteAt,
   withComplexScript,
   type Site,
 } from '../placement.ts';
+import { refuseLocked } from '../locked-content.ts';
 import {
   currentFace,
   pendingOwn,
@@ -39,6 +50,7 @@ import {
   withNewIds,
   type Ctx,
 } from './context.ts';
+import { moveRangeItems } from './marker.ts';
 import { strikeStruckNoteBodies, takeBackNotesOf } from './note-body.ts';
 
 /**
@@ -82,12 +94,14 @@ export interface InsertOptions {
   readonly quiet?: boolean;
   /** Never into this suggestion: the text goes on the base side, outside it. */
   readonly outsideOf?: string;
-  /** The destination of a move with this name. */
+  /** The destination of a move with this name: the copy goes between its range markers. */
   readonly move?: string;
   /** Several pieces, each with its own face or object (a move's copy, a note reference). */
   readonly pieces?: readonly Piece[];
   /** A tab or a break: it never goes into a control's prompt (rule 7 is for typed text). */
   readonly outsidePrompt?: boolean;
+  /** The open item of the inline control the keyboard types in, at its edge too (`insideSite`). */
+  readonly inside?: OrderedItem;
 }
 
 /** Units of one space, in a row. */
@@ -124,9 +138,11 @@ export function insertText(
   text: string,
   options: InsertOptions = {}
 ): string {
-  refuseLocked(ctx, p, offset, offset);
+  refuseLocked(ctx, p, offset, offset, { inside: options.inside });
   const site =
-    (options.outsidePrompt ? null : promptSite(ctx, p, offset)) ?? siteAt(ctx, p, offset);
+    (options.outsidePrompt ? null : promptSite(ctx, p, offset)) ??
+    (options.inside ? insideSite(ctx, p, offset, options.inside) : null) ??
+    siteAt(ctx, p, offset);
   const owner = site.neighbour ? pendingOwn(ctx, site.neighbour.item.by) : null;
 
   // Typing inside or beside your own pending text extends that suggestion
@@ -147,6 +163,11 @@ export function insertText(
     const atom = piece.content !== undefined || piece.field !== undefined;
     const length = atom ? 1 : piece.text.length;
     const itemFace = piece.face !== undefined ? piece.face : face;
+    const fieldPart = piece.field
+      ? { pieces: fieldPiecesWithFace(ctx, piece.field, itemFace) }
+      : {};
+    const barePart = piece.bare && piece.content ? { bare: true } : {};
+    const takesFormat = holdsRunFormat({ ...fieldPart, ...barePart });
     const item = createOrderedItem({
       space,
       offset: at,
@@ -154,22 +175,29 @@ export function insertText(
       kind: atom ? 'atom' : 'text',
       text: atom ? piece.text || '￼' : piece.text,
       node: piece.content ?? null,
-      ...(piece.field ? { pieces: fieldPiecesWithFace(ctx, piece.field, itemFace) } : {}),
+      ...fieldPart,
       face: itemFace,
       // One run per piece: pieces can differ in face
       run: at === 0 ? space : `${space}~${at}`,
       by: suggestion.id,
       // The rows and cells around the paragraph hold the new text too
       within: p.mark.within,
-      ...(options.fmts ? { fmts: options.fmts } : {}),
+      ...(options.fmts && takesFormat ? { fmts: options.fmts } : {}),
       ...(options.move === undefined ? {} : { move: options.move }),
       ...(options.quiet ? { quiet: true } : {}),
-      ...(piece.bare && piece.content ? { bare: true } : {}),
+      ...barePart,
     });
     at += length;
     return item;
   });
-  insertAtSite(ctx, site, items);
+  if (options.move === undefined) {
+    insertAtSite(ctx, site, items);
+  } else {
+    const [start, end] = moveRangeItems(ctx, p, 'To', options.move, suggestion.id);
+    insertAtSite(ctx, site, [start, ...items, end]);
+  }
+
+  refuseFieldInField(ctx, items);
   noteOwnAddition(ctx, suggestion.id, [{ story: ctx.story.name, space, from: 0, to: at }]);
   return suggestion.id;
 }
@@ -322,8 +350,12 @@ export function deleteText(
     for (const marker of inRunMarkers(ctx, chars, (x) => x.dels.includes(id), false))
       relabel(ctx.doc, ctx.story, marker, { dels: [...marker.dels, id] });
 
-    // A note whose references are all struck now: its text too, as Word writes it
-    strikeStruckNoteBodies(ctx, struck, id);
+    // A note whose references are all struck now: its text too, as Word writes a tracked
+    // deletion. A direct one removes a note only with the last reference that names it, as the
+    // engine does, struck ones too: compose leaves such a note out (`leftOutNoteItems`)
+    if (!ctx.direct) {
+      strikeStruckNoteBodies(ctx, struck, id);
+    }
   }
 
   // A new note whose own reference the author took back goes with it
@@ -335,7 +367,7 @@ export function deleteText(
 
 /** The pending suggestions of these records, each once. */
 function pendingSuggestionsOf(
-  ctx: Ctx,
+  ctx: Pick<Ctx, 'doc'>,
   records: readonly (OrderedFormatRecord | OrderedPropertyRecord)[]
 ): string[] {
   const found = new Set<string>();
@@ -349,6 +381,52 @@ const holdsChangeRecord = (properties: OoxmlElement | null, name: string): boole
   properties?.children.some((child) => isWml(child, name)) === true;
 
 /**
+ * The pending suggestions of an item's records of `target` that Word writes a change record for.
+ * A row height with no row record counts: Word records it on the table and the cells, and their
+ * reject takes the height away (`compose/row-heights.ts`).
+ */
+export const recordedPending = (
+  ctx: Pick<Ctx, 'doc'>,
+  item: OrderedItem,
+  target: OrderedPropertyRecord['target']
+): string[] =>
+  pendingSuggestionsOf(
+    ctx,
+    item.props.filter(
+      (kept) =>
+        kept.target === target && (writesRecord(kept) || heightRecordedElsewhere(ctx, item, kept))
+    )
+  );
+
+/** A row's height with no row record, not one of the row's own insertion (`pendingHeightOf`). */
+const heightRecordedElsewhere = (
+  ctx: Pick<Ctx, 'doc'>,
+  item: OrderedItem,
+  record: OrderedPropertyRecord
+): boolean =>
+  record.kind === 'element' &&
+  record.target === 'trPr' &&
+  record.untracked === true &&
+  record.element !== null &&
+  childNamed(record.element, 'trHeight') !== undefined &&
+  record.suggestion !== inserter(ctx.doc, item);
+
+/**
+ * The pending records whose change record a write with none of its own (a direct one, or a press
+ * on its author's own new paragraph) is made over: Word keeps one record, so their reject takes
+ * the write away too, as the engine's reject does.
+ */
+export function pendingRecordsUnder(
+  ctx: Ctx,
+  item: OrderedItem,
+  target: OrderedPropertyRecord['target']
+): string[] {
+  const shows =
+    target !== 'pPr' || holdsChangeRecord(shownParagraphProperties(ctx, item), 'pPrChange');
+  return shows ? recordedPending(ctx, item, target) : [];
+}
+
+/**
  * A format or property record Word writes a change record for: not one shown with none
  * (`untracked`: a format on the author's own pending words, a column's lent width), nor one
  * applied only once accepted.
@@ -359,8 +437,8 @@ const writesRecord = (record: OrderedFormatRecord | OrderedPropertyRecord): bool
 
 /**
  * Policy 2 (design D5): `kept`, a pending record of another suggestion, taken over by `by`. It
- * keeps its id, so runs keyed by record keep their faces. The takeover is reported to the host
- * once.
+ * keeps its id, so runs keyed by record keep their faces, and every suggestion it was taken from.
+ * The takeover is reported to the host once.
  */
 export function takenOver<T extends OrderedFormatRecord | OrderedPropertyRecord>(
   ctx: Ctx,
@@ -371,7 +449,7 @@ export function takenOver<T extends OrderedFormatRecord | OrderedPropertyRecord>
     ctx.replaced.push({ suggestion: kept.suggestion, by });
   }
 
-  return { ...kept, suggestion: by, replaced: kept.suggestion };
+  return withTakenFrom(kept, by, [...takenFrom(kept), kept.suggestion]);
 }
 
 /**
@@ -406,24 +484,18 @@ export function withFormat(
 ): OrderedFormatRecord[] {
   const fmts = item.fmts;
 
-  // A direct edit changes the text under a pending format and leaves the format record; it
-  // names the pending formats whose change record it was made over: their reject takes it away
+  // A direct edit changes the text under a pending format and leaves the format record
   if (ctx.direct) {
-    const recorded = holdsChangeRecord(shownFace(ctx, item), 'rPrChange');
-    const over = recorded ? pendingSuggestionsOf(ctx, fmts.filter(writesRecord)) : [];
-    return [
-      ...fmts,
-      over.length > 0 && record.kind === 'properties' ? { ...record, over } : record,
-    ];
+    return [...fmts, madeOver(ctx, item, record)];
   }
 
   return withTakeOver(ctx, fmts, record, (kept) => !writesRecord(kept));
 }
 
 /**
- * Policy 2 for property records: a change of a paragraph's (or a table's, a row's, a cell's)
- * properties takes over the pending records of other suggestions on the same properties, as
- * Word keeps one change record per properties element. The takeovers are reported.
+ * Policy 2 for property records: a change of a paragraph's (or a table's, a row's, a cell's, a
+ * section's) properties takes over the pending records of other suggestions on the same
+ * properties, as Word keeps one change record per properties element. The takeovers are reported.
  */
 export function withPropertyRecord(
   ctx: Ctx,
@@ -433,16 +505,12 @@ export function withPropertyRecord(
   const props = item.props;
 
   // A direct edit changes the properties under a pending record and leaves the record, and
-  // names the pending records whose change record it was made over: their reject takes it away
-  // (`over`). A paragraph press that changes nothing writes no record. A change Word records
-  // nowhere (a column's lent width) leaves the record too
+  // names the pending records whose change record it was made over (`over`). A paragraph press
+  // that changes nothing writes no record. A change Word records nowhere (a column's lent width)
+  // leaves the record too
   if (ctx.direct) {
-    const pending = props.filter((kept) => kept.target === record.target && writesRecord(kept));
-    const shows =
-      record.target !== 'pPr' ||
-      holdsChangeRecord(shownParagraphProperties(ctx, item), 'pPrChange');
-    const over = shows ? pendingSuggestionsOf(ctx, pending) : [];
-    const namesOver = record.kind === 'element' || record.kind === 'paragraphOp';
+    const over = pendingRecordsUnder(ctx, item, record.target);
+    const namesOver = record.kind !== 'object';
     return [...props, over.length > 0 && namesOver ? { ...record, over } : record];
   }
 
@@ -485,7 +553,8 @@ export function withPressFormat(
  * Whether a format press leaves a unit as it is, by the engine's rule: the press restates every
  * value the unit shows, and no change record is there to take over (a tracked press on a unit
  * with a pending record writes the record again under its own author, as Word keeps one record
- * per run, the original under the latest author). Such a press makes no change and no record.
+ * per run, the original under the latest author; a format on its author's own new words writes
+ * none). Such a press makes no change and no record.
  */
 export function formatKeeps(
   ctx: Ctx,
@@ -493,12 +562,27 @@ export function formatKeeps(
   face: OoxmlElement | null,
   write: OrderedFormatWrite
 ): boolean {
-  if (!ctx.direct && item.fmts.some((f) => statusOf(ctx.doc, f.suggestion) === 'pending'))
+  const recorded = (f: OrderedFormatRecord) =>
+    writesRecord(f) && statusOf(ctx.doc, f.suggestion) === 'pending';
+  if (!ctx.direct && item.fmts.some(recorded)) {
     return false;
+  }
+
   const children = face?.children ?? [];
   let scratch = 0;
   const merged = faceWithProperties(children, write, () => `keeps#${(scratch += 1)}`);
   return keepsPropertyChildren(children, merged);
+}
+
+/**
+ * A format with no change record of its own (a direct one, or one on its author's own pending
+ * words), naming the pending formats whose change record holds the unit (`over`): Word keeps one
+ * record for each run, so their reject takes it away too, as the engine's reject does.
+ */
+function madeOver(ctx: Ctx, item: OrderedItem, record: OrderedFormatRecord): OrderedFormatRecord {
+  const recorded = holdsChangeRecord(shownFace(ctx, item), 'rPrChange');
+  const over = recorded ? pendingSuggestionsOf(ctx, item.fmts.filter(writesRecord)) : [];
+  return over.length > 0 && record.kind === 'properties' ? { ...record, over } : record;
 }
 
 /** A format record of a suggestion's press, with its own id. */
@@ -512,16 +596,19 @@ function formatRecord(
 
 /**
  * A format on the author's own pending words: a record of their own suggestion that shows with
- * no change record (`untracked`), as the engine formats its own insertion. It names the change
- * that made it, so that change's undo takes it off and leaves the words.
+ * no change record (`untracked`), as the engine formats its own insertion, on the unit `item`.
+ * It names the change that made it, so that change's undo takes it off and leaves the words, and
+ * the pending formats it was made over (`madeOver`).
  */
 export function ownFormat(
   ctx: Ctx,
+  item: OrderedItem,
   own: OrderedSuggestion,
   seq: number,
   write: OrderedFormatWrite
 ): OrderedFormatRecord {
-  return { ...formatRecord(own.id, seq, write), untracked: true, change: ctx.ids.changeId };
+  const record = { ...formatRecord(own.id, seq, write), untracked: true, change: ctx.ids.changeId };
+  return madeOver(ctx, item, record);
 }
 
 /**
@@ -537,13 +624,18 @@ export function formatText(
   write: OrderedFormatWrite,
   into: OrderedSuggestion | null
 ): string | null {
-  refuseLocked(ctx, p, start, end, write.properties);
+  refuseLocked(ctx, p, start, end, { properties: write.properties });
   const chars = p.chars.slice(start, end);
   let suggestion = into;
   let result: string | null = into?.id ?? null;
   const seq = nextSeq(ctx.doc);
   for (const group of groupBySpace(chars)) {
     for (const item of isolateUnits(ctx.doc, ctx.story, group.space, group.start, group.end)) {
+      // A unit with no run (an equation, an element kept whole) takes no format
+      if (!holdsRunFormat(item)) {
+        continue;
+      }
+
       // A right-to-left run takes the complex-script partner too (rule 10)
       const face = currentFace(ctx, item, false);
       const written = { ...write, properties: withComplexScript(face, write.properties) };
@@ -551,7 +643,7 @@ export function formatText(
       const own = pendingOwn(ctx, item.by);
       if (own && insertedPending(ctx.doc, item)) {
         relabel(ctx.doc, ctx.story, item, {
-          fmts: [...item.fmts, ownFormat(ctx, own, seq, written)],
+          fmts: [...item.fmts, ownFormat(ctx, item, own, seq, written)],
         });
         result ??= own.id;
         continue;

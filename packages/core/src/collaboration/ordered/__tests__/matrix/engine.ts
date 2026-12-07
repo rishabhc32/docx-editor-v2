@@ -16,7 +16,7 @@ import {
   type OoxmlNode,
   type OoxmlPart,
 } from '../../../../store/package/ooxml-tree.ts';
-import { placeholderBlocksIn } from '../../../../store/store/content-control-prompt-glossary.ts';
+import { promptBlocksIn } from '../../../../store/store/content-control-prompt-glossary.ts';
 import {
   directParagraphProperties,
   mergedProperties,
@@ -153,7 +153,7 @@ export function engineDecide(
     const result = applyTreeOp(
       current,
       { op: action === 'accept' ? 'acceptRevision' : 'rejectRevision', revision },
-      { placeholderBlocks: (name) => placeholderBlocksIn(pkg, name) }
+      { placeholderBlocks: (name) => promptBlocksIn(pkg, current, name) }
     );
     if (result.ok) current = result.part;
   }
@@ -464,9 +464,16 @@ export function performEngine(
       const words = text(action.p).slice(start, end);
       const at = () => caretOf(text(action.to.p), action.to.at);
       if (action.kind === 'move') {
-        // The engine has no move: a cut, then a paste of the words at the destination
+        // The engine has no move: a cut, then a paste of the words at the destination. A refused
+        // cut refuses the move: the paste's commit would clear the refusal.
+        const before = surface.state().lastRejection;
         select(action.p, start, end);
         surface.deleteSelection();
+        const refusal = surface.state().lastRejection;
+        if (refusal && refusal !== before) {
+          throw new Error(`refused: ${refusal}`);
+        }
+
         select(action.to.p, at());
         surface.insertPlainText(words);
         return;

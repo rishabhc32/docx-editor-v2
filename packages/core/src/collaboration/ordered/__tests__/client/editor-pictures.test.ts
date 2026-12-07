@@ -4,10 +4,6 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { orderedPackageBytes } from '../../compose/package.ts';
-import {
-  validateRasterHeader,
-  type ImageDecodePort,
-} from '../../../../store/package/image-resources.ts';
 import { readOoxmlPackage } from '../../../../store/package/ooxml-package.ts';
 import { suggestionsOnlyPolicy } from '../../room/suggestions-only.ts';
 import { orderedBlobHash } from '../../protocol/blobs.ts';
@@ -22,6 +18,7 @@ import { docx, MATRIX_EXTRAS, p, pictureRun, RED_PNG, t } from '../word-fixtures
 import {
   closeAll,
   CODE,
+  decodePort,
   HeldTransport,
   HeldUpload,
   join,
@@ -30,11 +27,13 @@ import {
   ORGANISER,
   PARTY,
   ROOM,
+  roomMedia,
   sameAsRoom,
   settle,
   surface,
   type Person,
 } from './editor-harness.ts';
+import { readWordBase, roomFileOf } from '../word-bases.ts';
 import { testPerson } from '../test-persons.ts';
 
 /** A picture between two words, and a plain paragraph. */
@@ -44,15 +43,6 @@ const PICTURE_FILE = docx(
 );
 
 afterEach(closeAll);
-
-/** Decodes by the raster header, as the browser port does, without a browser. */
-const decodePort = (): ImageDecodePort => ({
-  async decode(bytes, mime) {
-    const header = validateRasterHeader(bytes, mime);
-    if (!header) throw new Error('not an image');
-    return { pixelWidth: header.pixelWidth, pixelHeight: header.pixelHeight, dpiX: 96, dpiY: 96 };
-  },
-});
 
 async function room() {
   const r = localRoom(PICTURE_FILE, { policy: suggestionsOnlyPolicy() });
@@ -122,9 +112,7 @@ describe('pictures in an ordered room', () => {
       ).toBe(true);
     }
     // Saved with the room's blobs: the media part is there while the picture is pending
-    const saved = orderedPackageBytes(r.room.document, readPackage(PICTURE_FILE), {
-      blobs: (hash) => r.blob(hash),
-    });
+    const saved = orderedPackageBytes(r.room.document, readPackage(PICTURE_FILE), roomMedia(r));
     const parts = readPackage(saved).partBytes;
     expect(
       [...parts.keys()].filter((name) => name.startsWith('/word/media/ordered_'))
@@ -190,6 +178,15 @@ function readPackage(bytes: Uint8Array) {
 const GIF = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'), (c) =>
   c.charCodeAt(0)
 );
+const GIF_HASH = orderedBlobHash(GIF);
+
+/** A one-pixel PNG the file does not hold. */
+const NEW_PNG = Uint8Array.from(
+  atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+  ),
+  (c) => c.charCodeAt(0)
+);
 
 async function insertPicture(
   person: Person,
@@ -218,11 +215,7 @@ function pendingOf(r: ReturnType<typeof localRoom>, author: string): string[] {
 }
 
 function saved(r: ReturnType<typeof localRoom>) {
-  return readPackage(
-    orderedPackageBytes(r.room.document, readPackage(PICTURE_FILE), {
-      blobs: (hash) => r.blob(hash),
-    })
-  );
+  return readPackage(orderedPackageBytes(r.room.document, readPackage(PICTURE_FILE), roomMedia(r)));
 }
 
 const mediaNames = (pkg: ReturnType<typeof readPackage>) =>
@@ -366,7 +359,8 @@ describe('pictures in an ordered room: every edit, decisions, faults', () => {
       upload: held.upload,
       imageDecodePort: decodePort(),
     });
-    await insertPicture(ben, 1, 0);
+    // The room's storage holds the file's own red picture: a new image is uploaded
+    await insertPicture(ben, 1, 0, GIF, 'image/gif');
     expect(held.waiting).toHaveLength(1);
 
     // The connection drops while the upload is on its way; the upload ends while it is down
@@ -375,7 +369,7 @@ describe('pictures in an ordered room: every edit, decisions, faults', () => {
     expect(ben.handle.session.status()).toBe('disconnected');
     held.goAll();
     await settle(4);
-    expect(r.blob(RED_HASH)).toEqual(RED_PNG);
+    expect(r.blob(GIF_HASH)).toEqual(GIF);
     expect(r.room.order).toBe(0);
     ben.handle.session.reconnect();
     await settle(24);
@@ -411,7 +405,7 @@ describe('pictures in an ordered room: every edit, decisions, faults', () => {
       place,
       object: {
         type: 'picture',
-        media: { sha256: RED_HASH, contentType: 'image/png', size: RED_PNG.length },
+        media: { sha256: GIF_HASH, contentType: 'image/gif', size: GIF.length },
         extent: { cx: 304_800, cy: 304_800 },
       },
     } as unknown as OrderedChange;
@@ -422,9 +416,9 @@ describe('pictures in an ordered room: every edit, decisions, faults', () => {
     // Once the bytes are stored, the same change applies
     const stored = await r.uploader({ person: testPerson('Dan'), ...PARTY })({
       location: `/ordered/${ROOM}/blobs/`,
-      sha256: RED_HASH,
-      contentType: 'image/png',
-      bytes: RED_PNG,
+      sha256: GIF_HASH,
+      contentType: 'image/gif',
+      bytes: GIF,
       signal: new AbortController().signal,
     });
     expect(stored).toEqual({ stored: true });
@@ -483,7 +477,8 @@ describe('pictures in an ordered room: take-back, text boxes, the other screen',
       room: ROOM,
       code: CODE,
       identity: { actorId: 'cara', name: 'Cara' },
-      wordFile: async () => PICTURE_FILE,
+      roomFile: async () => roomFileOf(PICTURE_FILE),
+      wordBase: readWordBase,
       upload: r.uploader({ person: testPerson('Cara'), ...ORGANISER }),
       // A read that takes a moment, as a network read does
       media: async (_location, sha256) => {
@@ -578,15 +573,15 @@ describe('pictures in an ordered room: a script', () => {
   test("the organiser's scripted picture (Office.js insertInlinePictureFromBase64) travels as Insert Picture's does", async () => {
     const { r, ana, ben } = await room();
     const before = listXml(ben);
-    // The file holds the red picture as its own part; the room holds no blob of it yet
-    expect(r.blob(RED_HASH)).toBeUndefined();
+    // A picture the room's storage does not hold yet
+    expect(r.blob(orderedBlobHash(NEW_PNG))).toBeUndefined();
     const host = createBrowserAutomationHost(ana.editor);
     const response = host.execute({
       operations: [
         {
           op: 'insertInlinePicture',
           span: { paragraph: scriptParagraph(host, 1) },
-          base64: Buffer.from(RED_PNG).toString('base64'),
+          base64: Buffer.from(NEW_PNG).toString('base64'),
           location: 'End',
         },
       ],
@@ -595,7 +590,7 @@ describe('pictures in an ordered room: a script', () => {
     await settle(16);
     expect(ana.refusals).toEqual([]);
     // The bytes went to the room once, by hash, and every copy shows the picture
-    expect(r.blob(RED_HASH)).toEqual(RED_PNG);
+    expect(r.blob(orderedBlobHash(NEW_PNG))).toEqual(NEW_PNG);
     for (const person of [ana, ben]) {
       expect(sameAsRoom(person, r)).toBe(true);
       expect(listXml(person).match(/<w:drawing/g)).toHaveLength(2);

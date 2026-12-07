@@ -7,6 +7,7 @@
 import {
   contentControlPropertiesContainerOf,
   contentControlPropertiesOf,
+  contentControlsIn,
   type ContentControlKind,
 } from '../package/content-control-nodes.ts';
 import { actorScopedSeed } from '../package/actor-scoped-ids.ts';
@@ -21,9 +22,15 @@ import type { OoxmlElement, OoxmlNode, OoxmlPart } from '../package/ooxml-tree.t
 import { usedParaIds, w14PrefixInScopeAt, withFreshParaIds } from '../package/para-id.ts';
 import { isInlineControl, isWml } from './content-control-checkbox.ts';
 import { showsPromptWhenEmpty } from './content-control-prompt-kinds.ts';
-import { valueContent } from './content-control-value-content.ts';
+import { isCommentAnchorRun, valueContent } from './content-control-value-content.ts';
 import { placeholderRunProperties } from './placeholder-materialize.ts';
-import { editedProperties, promptFor, textRun, wmlElement } from './tree-op-content-controls.ts';
+import {
+  editedProperties,
+  enclosingContentControls,
+  promptFor,
+  textRun,
+  wmlElement,
+} from './tree-op-content-controls.ts';
 import {
   cloneWithNewIds,
   contentControlContentOf,
@@ -35,7 +42,12 @@ import type { TreeOpResult } from './tree-op-types.ts';
 
 function holdsContent(node: OoxmlNode, depth: number): boolean {
   if (node.kind === 'textValue' || depth > MAX_INLINE_CONTAINER_DEPTH) return false;
-  if (node.kind === 'run') return node.children.some((child) => !isRunPropertiesNode(child));
+
+  // A comment's anchor is no content: it stays beside the prompt, as beside a value
+  if (node.kind === 'run') {
+    return !isCommentAnchorRun(node) && node.children.some((child) => !isRunPropertiesNode(child));
+  }
+
   if (node.localName === 'sdtPr' || node.localName === 'pPr') return false;
   return node.children.some((child) => holdsContent(child, depth + 1));
 }
@@ -144,12 +156,14 @@ export const BLANK_PROMPT_TEXT = '     ';
  * 16.114 writes `w:showingPlcHdr` and an empty `w:sdtEndPr`, drops `w:richText`, and fills the
  * content with one run of five spaces in no style. Word adds no glossary block (inline and
  * block controls, Accept of a deletion and Reject of an insertion, compatibility and native
- * mode).
+ * mode). An author's deletion of their own pending words gives the same prompt with no
+ * `w:sdtEndPr` (`endProperties` false; `withOwnEmptiedPrompts`).
  */
 export function withDecisionPrompt(
   part: OoxmlPart,
   controlId: string,
-  options?: EditOptions
+  options?: EditOptions,
+  { endProperties = true }: { readonly endProperties?: boolean } = {}
 ): OoxmlPart {
   const control = findContentControl(part, controlId);
   if (!control) return part;
@@ -173,23 +187,67 @@ export function withDecisionPrompt(
     ...flagged,
     children: flagged.children.filter((child) => !isWml(child, 'richText')),
   } as OoxmlNode;
-  const endProperties = control.children.find((child) => isWml(child, 'sdtEndPr'));
+  const ownEnd = control.children.find((child) => isWml(child, 'sdtEndPr'));
+  const end =
+    ownEnd ??
+    (endProperties
+      ? wmlElement(nextId, 'sdtEndPr', {
+          kind: 'contentControlEndProperties' as OoxmlNode['kind'],
+        })
+      : undefined);
   const rebuilt = {
     ...control,
     children: [
       properties,
-      endProperties ??
-        wmlElement(nextId, 'sdtEndPr', {
-          kind: 'contentControlEndProperties' as OoxmlNode['kind'],
-        }),
+      ...(end ? [end] : []),
       ...control.children.filter(
-        (child) => child.id !== sdtPr?.id && child !== endProperties && child.id !== content.id
+        (child) => child.id !== sdtPr?.id && child !== ownEnd && child.id !== content.id
       ),
       { ...content, children } as OoxmlNode,
     ],
   } as OoxmlNode;
   const written = replaceNode(part, control.id, rebuilt, options);
   return written.ok ? written.part : part;
+}
+
+/**
+ * `result` with each control a deletion in `paragraph` emptied showing its prompt again: an
+ * author's deletion of their own pending words takes them out with no revision, and Word then
+ * shows the control's prompt as after a decision, with no `w:sdtEndPr` (Word for Mac,
+ * 2026-11-25, `w58-after-own-delete.docx`). Struck text is content, so a strike empties none.
+ *
+ * `paragraph` is the paragraph before the deletion. Only `result.part` is looked up: the edit
+ * moved the id index to it, and a lookup in the part before would index it again per op.
+ */
+export function withOwnEmptiedPrompts(
+  paragraph: OoxmlNode,
+  result: TreeOpResult,
+  options?: EditOptions
+): TreeOpResult {
+  if (!result.ok) {
+    return result;
+  }
+
+  // The deletion changes only this paragraph, so a control around it empties only when the
+  // paragraph does, and a control inside it only when it held content.
+  const now = findNode(result.part, paragraph.id);
+  const emptied = now !== null && holdsContent(paragraph, 0) && !holdsContent(now, 0);
+  const around = emptied ? enclosingContentControls(result.part, paragraph.id) : [];
+  const inside = contentControlsIn(paragraph)
+    .map((entry) => entry.node)
+    .filter(controlHoldsContent);
+  let part = result.part;
+
+  // Innermost first, as a decision empties controls (`resolveKeepingControlState`): an inner
+  // control's prompt is content its emptied outer control holds
+  for (const control of [...around, ...inside].reverse()) {
+    const current = findContentControl(part, control.id);
+    if (current && !controlHoldsContent(current)) {
+      part = withDecisionPrompt(part, control.id, options, { endProperties: false });
+    }
+  }
+
+  return part === result.part ? result : { ...result, part };
 }
 
 const isParagraph = (node: OoxmlNode): boolean => node.kind === 'paragraph' || isWml(node, 'p');

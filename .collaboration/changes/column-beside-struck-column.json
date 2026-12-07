@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A decision that removed a cell refused (incomplete-group) when the cell before it, which takes its width, was another author's pending deleted cell: the planner decided that cell's deletion with it. In an ordered room, the organiser could not reject a party's new column right after another person's struck column, nor accept a column deletion right after another person's struck column.",
+  "after": "The removed cell's width goes to the cell before it, as Word decides a w:cellIns or w:cellDel, and that cell's own deletion stays its own decision. Each column is decided alone, both ways and in either order, with the same widths in the room and in the editor alone.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. A decision the engine refused before now applies; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/store/__tests__/revision-batch-tables.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-columns-side-by-side.test.ts"
+  ],
+  "changeset": "column-beside-struck-column",
+  "migration": null
+}

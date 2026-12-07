@@ -30,11 +30,11 @@ import {
   defaultOrderedSchedule,
   OrderedFrameError,
   OrderedLink,
-  OrderedWordFileUnavailable,
+  OrderedRoomFileUnavailable,
   type OrderedReconnect,
   type OrderedSchedule,
 } from './link.ts';
-import { openOrderedRoomFile, OrderedWordFileError } from './open.ts';
+import { openOrderedCheckpoint, orderedCheckpointBase, OrderedWordFileError } from './open.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import type { OrderedBlobRefusalCode } from '../protocol/blobs.ts';
 import {
@@ -73,13 +73,24 @@ export interface OrderedCollaborationOptions {
   /** The editor port's document id. Default: the room's name. */
   readonly documentId?: string;
   readonly sessionId?: string;
-  /** The namespace of this session's change ids. Default: a new one. Never reuse one. */
+  /**
+   * The namespace of this session's change ids. Default: a new one. A host may keep one for a page
+   * across its reloads: the session counts on past the counters its document holds. Never give
+   * one namespace to two sessions at once.
+   */
   readonly namespace?: string;
   /**
-   * Read the room's Word file `file` from `location`, the place `welcome` names: a Word file, or
-   * a room checkpoint (`writeOrderedCheckpoint`), whose media the client reads through `media`.
+   * Read the room's file `file` from `location`, the place `welcome` names: a room checkpoint
+   * (`writeOrderedCheckpoint`, never a Word file), whose media the client reads through `media`.
    */
-  readonly wordFile: (location: string, file: number) => Promise<Uint8Array>;
+  readonly roomFile: (location: string, file: number) => Promise<Uint8Array>;
+  /**
+   * Read the room's base a room checkpoint names, by its SHA-256 (`orderedCheckpointBase`): the
+   * Word file the room was first opened from, without the media the room's storage holds
+   * (`OrderedWordFile.wordBase`). It never changes, so a host may serve it to be cached. The bytes
+   * are checked against the hash and the size.
+   */
+  readonly wordBase: (sha256: string) => Promise<Uint8Array>;
   /**
    * Read a picture the room stores, by its SHA-256, from `location` (the place `welcome` names
    * for media). The bytes are checked against the hash and the content type before they show.
@@ -92,7 +103,7 @@ export interface OrderedCollaborationOptions {
    * name (`blob-refused`).
    */
   readonly upload: OrderedMediaUploader;
-  /** Caps on reading the Word file. */
+  /** Caps on reading the room's base. */
   readonly limits?: OoxmlPackageLimits;
   /** Keep edits while the connection is down and send them on reconnect. Default true. */
   readonly offlineEditing?: boolean;
@@ -187,8 +198,8 @@ export interface OrderedCollaborationSession extends EditorCollaborationSession 
   addSelectionComment(text: string): string | null;
   /**
    * Reply with `text` to the thread of comment `comment` (its `w:id`), as `addComment` does: the
-   * reply answers the thread's first comment, and its range sits beside that comment's. Returns
-   * the reply's id, or null.
+   * reply answers the thread's first comment, and its range sits on that comment's, after the
+   * thread's earlier replies. Returns the reply's id, or null.
    */
   replyToComment(comment: string, text: string): string | null;
   /**
@@ -236,6 +247,12 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
   #presence: OrderedPresenceState | null = null;
   #presenceQueued = false;
   #joinTarget = 0;
+  /**
+   * The room's file number the copy opened. Not the document's own `file`: a room's file keeps
+   * the spaces of the first Word file it came from. Before the first join, file 1: the room then
+   * sends its current file.
+   */
+  #file = 1;
   readonly #reads: OrderedMediaReads;
   readonly #uploads: OrderedMediaUploads;
   #joined: { resolve: () => void; reject: (error: unknown) => void } | null = null;
@@ -278,8 +295,7 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
           v: ORDERED_PROTOCOL_VERSION,
           type: 'hello',
           room: options.room,
-          // A copy with nothing applied yet names file 1: the room sends its current file
-          file: Math.max(1, this.core?.replica.doc.file ?? 1),
+          file: this.#file,
           last: this.core?.replica.saved ?? 0,
           code: options.code,
           namespace,
@@ -383,23 +399,24 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     }
   }
 
-  /** The first join: read the room's Word file, open it as the room does, and catch up. */
+  /**
+   * The first join: read the room's file and the base it names, open them as the room does, and
+   * catch up.
+   */
   async #firstWelcome(message: OrderedWelcomeMessage): Promise<void> {
-    let bytes: Uint8Array;
-    try {
-      bytes = await this.#options.wordFile(message.location, message.file);
-    } catch (error) {
-      throw new OrderedWordFileUnavailable(error);
-    }
-
+    const bytes = await hostRead(() => this.#options.roomFile(message.location, message.file));
+    const { sha256 } = orderedCheckpointBase(bytes);
+    const wordBase = await hostRead(() => this.#options.wordBase(sha256));
     if (this.destroyed) {
       return;
     }
 
-    const opened = openOrderedRoomFile(bytes, {
+    const opened = openOrderedCheckpoint(bytes, {
       file: message.file,
+      wordBase,
       ...(this.#options.limits === undefined ? {} : { limits: this.#options.limits }),
     });
+    this.#file = message.file;
     const replica = new OrderedReplica({
       doc: opened.document,
       person: this.#person,
@@ -438,7 +455,7 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
   /** A join after a dropped link: check the file, go back to the save, take the room's order. */
   #rejoin(message: OrderedWelcomeMessage, core: OrderedSessionCore): void {
     const replica = core.replica;
-    if (message.file !== replica.doc.file) {
+    if (message.file !== this.#file) {
       this.#reload('file');
       return;
     }
@@ -668,12 +685,16 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
 
   #failed(error: unknown): void {
     const message = error instanceof Error ? error.message : 'failed';
-    if (error instanceof OrderedFrameError) this.#fatal('collaboration-format-mismatch', message);
-    else if (error instanceof OrderedWordFileUnavailable) this.#fatal('blob-read', message);
-    // The Word file does not open, or is past the load limits
-    else if (error instanceof OrderedWordFileError || error instanceof OrderedRefusal)
+    if (error instanceof OrderedFrameError) {
+      this.#fatal('collaboration-format-mismatch', message);
+    } else if (error instanceof OrderedRoomFileUnavailable) {
+      this.#fatal('blob-read', message);
+    } else if (error instanceof OrderedWordFileError || error instanceof OrderedRefusal) {
+      // The room's file does not open, or is past the load limits
       this.#fatal('invalid-baseline', message);
-    else this.#fatal('remote-apply-failed', error instanceof Error ? error.name : 'failed');
+    } else {
+      this.#fatal('remote-apply-failed', error instanceof Error ? error.name : 'failed');
+    }
   }
 
   // ---- presence and requests ----
@@ -778,8 +799,17 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
   }
 }
 
+/** A file the host reads for the client: a failure is the host's, not the file's. */
+async function hostRead(read: () => Promise<Uint8Array>): Promise<Uint8Array> {
+  try {
+    return await read();
+  } catch (error) {
+    throw new OrderedRoomFileUnavailable(error);
+  }
+}
+
 /**
- * Join an ordered room: connect, read the room's Word file, catch up, and return the document
+ * Join an ordered room: connect, read the room's file, catch up, and return the document
  * for the editor with the session to give the editor's collaboration module.
  *
  * @throws RangeError for an invalid identity, person, namespace or document id.

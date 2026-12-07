@@ -28,8 +28,8 @@ import {
   findContentControl,
   hasGlossaryPlaceholderRef,
   isShowingPlaceholder,
-  normalizeSdtFullDate,
 } from '../store/tree-op-nodes.ts';
+import { normalizeSdtFullDate } from '../store/content-control-dates.ts';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const W14 = 'http://schemas.microsoft.com/office/word/2010/wordml';

@@ -10,23 +10,33 @@ import { materializeGlossaryPlaceholders } from '../../../store/store/placeholde
 import { loadOrderedPackage, orderedStoryParts, type OrderedLoadOptions } from '../load/load.ts';
 import {
   holdsCheckpointManifest,
-  readCheckpoint,
-  type CheckpointPersons,
+  recordWordBase,
+  wordBaseBytes,
+  wordBaseOf,
+  type OrderedWordBase,
+  type OrderedWordBaseBytes,
 } from '../model/checkpoint.ts';
-import { recordFileMedia } from '../model/file-media.ts';
-import { orderedAuthorName, type OrderedPerson } from '../model/person.ts';
-import type { OrderedFileMedia } from '../model/resources.ts';
 import type { OrderedDocument } from '../model/types.ts';
-import { withCheckpointTakeovers } from './takeovers.ts';
+import { isCheckpoint, openSnapshot, snapshotHeader } from './open-snapshot.ts';
 
-/** How to open a room's Word file. @public */
+/** How to open a room's file: the Word file a room is made from, or a checkpoint. @public */
 export interface OrderedWordFileOptions {
-  /** The room's Word file number: the room and every client open one file with one number. */
+  /** The room's file number: the room and every client open one file with one number. */
   readonly file: number;
   /** Caps on the package read. A caller may lower the engine's defaults. */
   readonly limits?: OoxmlPackageLimits;
   /** Caps on the load. */
-  readonly load?: Omit<OrderedLoadOptions, 'file' | 'placeholders' | 'persons' | 'commentPersons'>;
+  readonly load?: Omit<OrderedLoadOptions, 'file' | 'placeholders'>;
+}
+
+/** How to open a room checkpoint. @public */
+export interface OrderedCheckpointOptions extends OrderedWordFileOptions {
+  /**
+   * The room's base the checkpoint names ({@link orderedCheckpointBase}): the `wordBase` bytes
+   * {@link openOrderedWordFile} gave for the Word file the room is made from. The open checks
+   * their size and SHA-256.
+   */
+  readonly wordBase: Uint8Array;
 }
 
 /**
@@ -39,40 +49,55 @@ export interface OrderedWordFile {
   /**
    * The package the document was loaded from. Compose and save keep its other parts. From a
    * checkpoint, it holds no bytes for the media the checkpoint names by reference: the
-   * document's `resources.fileMedia` lists them.
+   * document's `resources.fileMedia` lists them. A checkpoint written from it names `wordBase`.
    */
   readonly base: OoxmlPackage;
+  /**
+   * The room's base: from a Word file, its entries with their exact bytes but without the media a
+   * checkpoint names by reference (`orderedPackageMedia`, which a host stores in the room's
+   * storage), made at its first read, so an open that never reads it pays nothing for it; from a
+   * checkpoint, the base it was opened with. A host stores it by its SHA-256 once, at a room's
+   * start, and serves it to pages (`wordBase(sha256)`).
+   */
+  readonly wordBase: OrderedWordBaseBytes;
   readonly document: OrderedDocument;
+  /**
+   * The room's last order number a checkpoint holds: the room's log after it starts at 1. None
+   * for a Word file.
+   */
+  readonly order?: number;
 }
 
 /** Why a Word file or a room checkpoint did not open. @public */
 export class OrderedWordFileError extends Error {
   /**
    * The package reader's reason (`zip-limit`, `missing-part`, ...) or `no-main-document`. A Word
-   * file that holds a checkpoint's manifest: `checkpoint`. A checkpoint: `not-checkpoint` (it
-   * holds no manifest), `checkpoint-format` or `checkpoint-version` (the manifest names another
-   * format or version of it), or `checkpoint-manifest` (the manifest does not read, or does not
-   * fit the file).
+   * file that is a checkpoint: `checkpoint`. A checkpoint: `not-checkpoint` (it holds no item
+   * list), `checkpoint-format` or `checkpoint-version` (it names another format, or a version this
+   * reader does not read: every open refuses by this one a room file of version 5 or older, a
+   * Word file with the manifest beside it), `checkpoint-base` (the room's base given is not the
+   * one it names, by size or SHA-256), or `checkpoint-content` (it does not read, or does not fit
+   * the file).
    */
   readonly reason: string;
 
   constructor(reason: string) {
-    super(`The room's Word file cannot be opened: ${reason}`);
+    super(`The file cannot be opened: ${reason}`);
     this.name = 'OrderedWordFileError';
     this.reason = reason;
   }
 }
 
 /**
- * Open a room's Word file as the room server and every client must, so every copy holds the same
- * items under the same addresses (design D8): the engine's bounded read (the trust boundary), the
- * editor's normalization when it opens a document (a valid `w14:paraId` on every paragraph, an
- * empty control's glossary prompt) and when it saves one (a text box's VML fallback copy in step
- * with its DrawingML copy), and the ordered load under the file's number. A room checkpoint does
- * not open as a Word file: {@link openOrderedCheckpoint} opens it.
+ * Open the Word file a room is made from as the room server and every client must, so every copy
+ * holds the same items under the same addresses (design D8): the engine's bounded read (the trust
+ * boundary), the editor's normalization when it opens a document (a valid `w14:paraId` on every
+ * paragraph, an empty control's glossary prompt) and when it saves one (a text box's VML fallback
+ * copy in step with its DrawingML copy), and the ordered load under the file's number. A room
+ * checkpoint does not open as a Word file: {@link openOrderedCheckpoint} opens it.
  *
- * @throws OrderedWordFileError when the package does not read, has no main document, or holds
- *   a checkpoint's manifest (`checkpoint`).
+ * @throws OrderedWordFileError when the package does not read or has no main document, when it is
+ *   a checkpoint (`checkpoint`), or a room file of version 5 or older (`checkpoint-version`).
  * @throws OrderedRefusal when a story is past the load limits.
  * @public
  */
@@ -80,119 +105,127 @@ export function openOrderedWordFile(
   bytes: Uint8Array,
   options: OrderedWordFileOptions
 ): OrderedWordFile {
-  const pkg = readPackage(bytes, options);
-  if (holdsCheckpointManifest(pkg)) {
+  if (isCheckpoint(bytes)) {
     throw new OrderedWordFileError('checkpoint');
   }
 
-  return openRead(pkg, [], options);
+  return openWordPackage(bytes, options);
 }
 
 /**
- * Open a room checkpoint (`writeOrderedCheckpoint`) as {@link openOrderedWordFile} opens the
- * Word file it stands for: the same document, under the same addresses. No media bytes are
- * read. The document's `resources.fileMedia` lists the media the checkpoint names by reference;
- * a client reads each one through its `media` reader, and `composeOrderedPackage` and
- * `writeOrderedPackage` put the bytes back in their places. Each room item has the person the
- * manifest names for its marks' `w:id`s, whatever the file number it opens under, and each
- * record a suggestion took from another (policy 2) is that record again, with `replaced`.
+ * The room's base a room checkpoint names, from its header alone: a caller reads it (a host
+ * stores it by its SHA-256, from the `wordBase` {@link openOrderedWordFile} gave), then opens
+ * the checkpoint with it ({@link openOrderedCheckpoint}).
  *
- * @throws OrderedWordFileError when the package does not read or has no main document, or when
- *   it is not a checkpoint of this engine's format and version (`not-checkpoint`,
- *   `checkpoint-format`, `checkpoint-version`, `checkpoint-manifest`).
+ * @throws OrderedWordFileError as {@link openOrderedCheckpoint} does for the header:
+ *   `not-checkpoint`, `checkpoint-format`, `checkpoint-version` or `checkpoint-content`.
+ * @public
+ */
+export function orderedCheckpointBase(bytes: Uint8Array): OrderedWordBase {
+  if (!isCheckpoint(bytes)) {
+    notCheckpoint(bytes);
+  }
+
+  return snapshotHeader(bytes).base;
+}
+
+/**
+ * Open a room checkpoint (`writeOrderedCheckpoint`) with the room's base it names
+ * (`options.wordBase`): the document the room saved, field by field, with every address as saved.
+ * Its `file` stays the number its loaded spaces hold; the room's own number of the file
+ * (`options.file`) moves at each close.
+ * No media bytes are read: the base package holds none for the media the checkpoint names by
+ * reference, and the document's `resources.fileMedia` lists them; a client reads each one through
+ * its `media` reader, and `composeOrderedPackage` and `writeOrderedPackage` put the bytes back in
+ * their places.
+ *
+ * @throws OrderedWordFileError when a package does not read, when the file is not a checkpoint of
+ *   this engine's format and version (`not-checkpoint`, `checkpoint-format`, `checkpoint-version`,
+ *   `checkpoint-content`), or when `options.wordBase` is not the room's base it names
+ *   (`checkpoint-base`).
  * @throws OrderedRefusal when a story is past the load limits.
  * @public
  */
 export function openOrderedCheckpoint(
   bytes: Uint8Array,
-  options: OrderedWordFileOptions
+  options: OrderedCheckpointOptions
 ): OrderedWordFile {
-  return openCheckpointRead(readPackage(bytes, options), options);
+  if (!isCheckpoint(bytes)) {
+    notCheckpoint(bytes, options.limits);
+  }
+
+  return openSnapshot(bytes, options.wordBase, options);
 }
 
 /**
- * A room's file as a client reads it: a checkpoint when it holds the manifest, else a Word file.
+ * Refuse a file that is no checkpoint, read for its refusals first: a room file of version 5 or
+ * older is refused by name.
  */
-export function openOrderedRoomFile(
-  bytes: Uint8Array,
-  options: OrderedWordFileOptions
-): OrderedWordFile {
-  const pkg = readPackage(bytes, options);
-  return holdsCheckpointManifest(pkg)
-    ? openCheckpointRead(pkg, options)
-    : openRead(pkg, [], options);
+function notCheckpoint(bytes: Uint8Array, limits?: OoxmlPackageLimits): never {
+  readPackage(bytes, limits);
+  throw new OrderedWordFileError('not-checkpoint');
 }
 
-/** The engine's bounded read of a room's file. */
-function readPackage(bytes: Uint8Array, options: OrderedWordFileOptions): OoxmlPackage {
-  const read = readOoxmlPackage(bytes, options.limits ?? {});
-  if (!read.ok) throw new OrderedWordFileError(read.reason);
+/**
+ * The engine's bounded read of a room's file that holds no item list. A room file of version 5 or
+ * older, the Word file with the room's facts beside it in a manifest, does not open: no engine
+ * reads it now (design D14).
+ */
+function readPackage(bytes: Uint8Array, limits: OoxmlPackageLimits = {}): OoxmlPackage {
+  const read = readOoxmlPackage(bytes, limits);
+  if (!read.ok) {
+    throw new OrderedWordFileError(read.reason);
+  }
+
+  if (holdsCheckpointManifest(read.package)) {
+    throw new OrderedWordFileError('checkpoint-version');
+  }
+
   return read.package;
 }
 
 /**
- * A read checkpoint package, opened without its manifest and with the media, the persons and the
- * takeovers it names.
+ * A Word file, opened from its normalized package. The room's base keeps the file's own bytes of
+ * every entry but the media a checkpoint names by reference: a checkpoint names it, and every later
+ * open normalizes it to the trees the room loaded, with the same node ids. So the room, each
+ * reopen and the editor alone read one form of the file.
  */
-function openCheckpointRead(pkg: OoxmlPackage, options: OrderedWordFileOptions): OrderedWordFile {
-  const checkpoint = readCheckpoint(pkg);
-  if (!checkpoint.ok) {
-    throw new OrderedWordFileError(checkpoint.reason);
-  }
-
-  const opened = openRead(checkpoint.base, checkpoint.media, options, checkpoint.persons);
-  if (
-    !withCheckpointTakeovers(opened.document, opened.base, checkpoint.takeovers) ||
-    !personsFit(opened.document)
-  ) {
-    throw new OrderedWordFileError('checkpoint-manifest');
-  }
-
-  return opened;
+function openWordPackage(bytes: Uint8Array, options: OrderedWordFileOptions): OrderedWordFile {
+  const read = readPackage(bytes, options.limits);
+  const base = normalizedRoomPackage(read);
+  const document = loadOrderedPackage(base, { ...options.load, file: options.file });
+  recordWordBase(base, () => wordBaseBytes(read));
+  return {
+    base,
+    document,
+    get wordBase() {
+      return wordBaseOf(base);
+    },
+  };
 }
 
-/** Whether every item and comment the manifest gives a person carries that person's Word name. */
-function personsFit(doc: OrderedDocument): boolean {
-  const fits = ({ author, person }: { author: string; person: OrderedPerson | null }) =>
-    person === null || author === orderedAuthorName(person);
-  for (const { attribution } of doc.suggestions.values()) {
-    if (!fits(attribution)) {
-      return false;
-    }
-  }
-
-  for (const comment of doc.comments.values()) {
-    if (!fits(comment)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-/** A read package, normalized and loaded, with the file's media and persons a checkpoint names. */
-function openRead(
-  pkg: OoxmlPackage,
-  fileMedia: readonly OrderedFileMedia[],
-  options: OrderedWordFileOptions,
-  persons?: CheckpointPersons
-): OrderedWordFile {
+/**
+ * A read package as every open of a room's file normalizes it, the same bytes to the same trees:
+ * the editor's normalization when it opens a document (a valid `w14:paraId` on every paragraph, an
+ * empty control's glossary prompt) and when it saves one (a text box's VML fallback copy in step
+ * with its DrawingML copy).
+ *
+ * @throws OrderedWordFileError `no-main-document`.
+ */
+export function normalizedRoomPackage(pkg: OoxmlPackage): OoxmlPackage {
   let base = pkg;
   const main = base.parts.get(base.mainDocumentPart);
-  if (!main) throw new OrderedWordFileError('no-main-document');
+  if (!main) {
+    throw new OrderedWordFileError('no-main-document');
+  }
+
   base = withPart(base, materializeGlossaryPlaceholders(base, normalizeParagraphIdentity(main)));
-  for (const [name, part] of orderedStoryParts(base))
-    if (name !== base.mainDocumentPart) base = withPart(base, normalizeParagraphIdentity(part));
+  for (const [name, part] of orderedStoryParts(base)) {
+    if (name !== base.mainDocumentPart) {
+      base = withPart(base, normalizeParagraphIdentity(part));
+    }
+  }
 
   // As a save writes them, so the file the room saves reopens to the same paragraph ids
-  base = textboxFallbackExportPackage(base);
-  const document = loadOrderedPackage(base, {
-    ...options.load,
-    file: options.file,
-    ...(persons === undefined
-      ? {}
-      : { persons: persons.revisions, commentPersons: persons.comments }),
-  });
-  recordFileMedia(document, fileMedia);
-  return { base, document };
+  return textboxFallbackExportPackage(base);
 }

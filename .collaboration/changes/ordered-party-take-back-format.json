@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "The suggestions-only policy refused a party's take-back of their own pending words (a deletion over them, a retract, or the undo of their own edit) while another person's pending run format was on them, as others_suggestions. The editor alone, Word and the host's check allow it, and the organiser's reject of the words takes the format too.",
+  "after": "That take-back passes, and the format goes with the words. Another person's deletion of the words, and their format or property change on the party's new paragraph mark, still refuse it.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. The room allows more changes; every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-take-back.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-verdicts.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-party-rules.test.ts"
+  ],
+  "changeset": "ordered-party-take-back-format",
+  "migration": null
+}

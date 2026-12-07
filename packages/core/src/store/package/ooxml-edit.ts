@@ -138,6 +138,8 @@ export interface RetainedPrompt {
   readonly inline: boolean;
   /** The control's `w:sdtContent` children as the prompt showed them. */
   readonly nodes: readonly OoxmlNode[];
+  /** The part that showed the prompt, whose relationships its nodes name. */
+  readonly owner: string;
 }
 
 /**
@@ -361,14 +363,6 @@ export function createNodeIdAllocator(
   family: 'new' | 'paste' = 'new'
 ): () => string {
   return allocatorIn(part, family);
-}
-
-/**
- * Ids for the property containers a paragraph-mark stamp creates. Resolving the mark removes
- * containers of this family only, so containers the source already had stay.
- */
-export function createMarkContainerIdAllocator(part: OoxmlPart): () => string {
-  return allocatorIn(part, 'mark');
 }
 
 function allocatorIn(part: OoxmlPart, family: string): () => string {

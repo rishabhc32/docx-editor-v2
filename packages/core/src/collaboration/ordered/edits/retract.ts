@@ -1,16 +1,27 @@
 // Undo in a room is a new change that takes back the author's own suggestion, so it never
 // touches another person's text.
 
-import { storyOfItem, statusOf, suggestionsOf } from '../model/document.ts';
+import {
+  isLentWidth,
+  isSplitEdge,
+  itemsAddedBy,
+  storyOfItem,
+  statusOf,
+  suggestionsOf,
+} from '../model/document.ts';
 import { forgetAdded, isolateUnits, relabel } from '../model/mutations.ts';
 import { sameMaker, type OrderedMaker } from '../model/person.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
+import { takenFrom, withTakenFrom } from '../model/takeovers.ts';
 import type {
   OrderedDocument,
+  OrderedFormatRecord,
   OrderedItem,
   OrderedItemLabels,
+  OrderedPropertyRecord,
   OrderedStory,
 } from '../model/types.ts';
+import { keepSplitPartsApart } from './split-parts.ts';
 
 /** Whether a pending suggestion other than `own` labels the item. */
 export function othersPending(doc: OrderedDocument, item: OrderedItem, own: string): boolean {
@@ -25,9 +36,10 @@ export function othersPending(doc: OrderedDocument, item: OrderedItem, own: stri
 
 /**
  * Format or property records without the suggestion `id`'s. A record it took from another
- * suggestion (policy 2) goes back to that suggestion while it is pending.
+ * suggestion (policy 2) goes back to the latest suggestion it was taken from that is still
+ * pending, with the links before that one.
  */
-function recordsWithout<T extends { readonly suggestion: string; readonly replaced?: string }>(
+function recordsWithout<T extends OrderedFormatRecord | OrderedPropertyRecord>(
   doc: OrderedDocument,
   records: readonly T[],
   id: string
@@ -39,11 +51,13 @@ function recordsWithout<T extends { readonly suggestion: string; readonly replac
       continue;
     }
 
-    if (record.replaced !== undefined && statusOf(doc, record.replaced) === 'pending') {
-      const { replaced, ...rest } = record;
-
-      // Still a T: `replaced` is optional on every record type
-      out.push({ ...rest, suggestion: replaced } as T);
+    const chain = takenFrom(record);
+    for (let back = chain.length - 1; back >= 0; back -= 1) {
+      const to = chain[back];
+      if (to !== undefined && statusOf(doc, to) === 'pending') {
+        out.push(withTakenFrom(record, to, chain.slice(0, back)));
+        break;
+      }
     }
   }
 
@@ -69,6 +83,9 @@ export function retractSuggestion(
   }
 
   const items = [...(doc.labelled.get(suggestion) ?? [])];
+  const edges = items.filter(
+    (item) => item.by === suggestion && isSplitEdge(item) && !item.retracted
+  );
   const moves = new Set<string>();
   for (const item of items) {
     if (item.by === suggestion && item.move !== null) moves.add(item.move);
@@ -113,8 +130,14 @@ export function retractSuggestion(
       change.cancelledFmts = item.cancelledFmts.filter((f) => f.suggestion !== suggestion);
     }
 
-    if (item.props.some((r) => r.suggestion === suggestion))
+    if (item.props.some((r) => r.suggestion === suggestion)) {
       change.props = recordsWithout(doc, item.props, suggestion);
+      const lent = item.props.filter(isLentWidth).filter((r) => r.suggestion === suggestion);
+      if (lent.length > 0) {
+        change.takenBackLendings = [...item.takenBackLendings, ...lent];
+      }
+    }
+
     if (item.within.dels.includes(suggestion))
       change.within = {
         by: item.within.by,
@@ -122,24 +145,32 @@ export function retractSuggestion(
       };
     relabel(doc, story, item, change);
   }
+
+  keepSplitPartsApart(doc, edges);
 }
 
 /**
  * Take back exactly what `changes` of an author did to the author's own pending suggestions:
  * the undo of one editor commit, as the editor's undo takes it back. The items they took back
  * show again (`taken`), the units they typed into those suggestions are taken back
- * (`doc.added`), and the formats they gave those words come off (a format record's `change`).
+ * (`doc.added`), and the formats they gave those words and the values they gave those controls
+ * come off (a record's `change`).
  * The validator keeps `changes` to the sender's own namespace. Refused while a suggestion that
- * inserted an item to show again is decided. Returns the suggestions the items carry.
+ * inserted an item it changes is decided: a decision is final. Returns the suggestions the items
+ * carry.
  */
 export function undoOwnEdits(doc: OrderedDocument, changes: readonly string[]): string[] {
   const undone = new Set(changes);
   const edited = new Set(changes.flatMap((change) => [...(doc.ownEdited.get(change) ?? [])]));
-  const shown = [...edited].filter((item) => item.taken && undone.has(item.taken));
-  for (const item of shown)
-    for (const inserter of [item.by, ...item.within.by])
-      if (inserter !== null && statusOf(doc, inserter) !== 'pending')
+  const added = changes.flatMap((change) => itemsAddedBy(doc, change));
+  for (const item of [...edited, ...added]) {
+    for (const inserter of [item.by, ...item.within.by]) {
+      if (inserter !== null && statusOf(doc, inserter) !== 'pending') {
         throw new OrderedRefusal('not-pending', inserter);
+      }
+    }
+  }
+
   const carried = new Set<string>();
   const write = (story: OrderedStory, item: OrderedItem, change: Partial<OrderedItemLabels>) => {
     relabel(doc, story, item, change);
@@ -158,6 +189,13 @@ export function undoOwnEdits(doc: OrderedDocument, changes: readonly string[]): 
       (record) => record.kind !== 'properties' || !undone.has(record.change ?? '')
     );
     if (fmts.length !== item.fmts.length) change.fmts = fmts;
+    const props = item.props.filter(
+      (record) => record.kind !== 'element' || !undone.has(record.change ?? '')
+    );
+    if (props.length !== item.props.length) {
+      change.props = props;
+    }
+
     write(story, item, change);
   }
 

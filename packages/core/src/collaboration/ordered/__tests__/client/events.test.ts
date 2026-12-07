@@ -5,6 +5,7 @@ import { createOrderedCollaboration } from '../../client/create.ts';
 import type { OrderedTransport } from '../../client/transport.ts';
 import type { OrderedEventMessage } from '../../protocol/messages.ts';
 import { closeAll, CODE, FILE, localRoom, PARTY, ROOM, settle } from './editor-harness.ts';
+import { readWordBase, roomFileOf } from '../word-bases.ts';
 import { testPerson } from '../test-persons.ts';
 
 afterEach(closeAll);
@@ -33,7 +34,8 @@ describe('host events', () => {
       room: ROOM,
       code: CODE,
       identity: { actorId: 'ana', name: 'Ana' },
-      wordFile: async () => FILE,
+      roomFile: async () => roomFileOf(FILE),
+      wordBase: readWordBase,
       upload: room.uploader({ person: testPerson('Ana'), ...PARTY }),
       schedule: null,
       onEvent: (event) => {

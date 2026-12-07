@@ -15,6 +15,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   sameAsRoom,
   screenFollowsList,
   settle,
@@ -35,7 +36,7 @@ const kinds = (room: ReturnType<typeof localRoom>): string[] =>
 function savedSettings(room: ReturnType<typeof localRoom>): string {
   const base = readOoxmlPackage(FILE);
   if (!base.ok) throw new Error('no base');
-  const bytes = orderedPackageBytes(room.room.document, base.package);
+  const bytes = orderedPackageBytes(room.room.document, base.package, roomMedia(room));
   const reopened = readOoxmlPackage(bytes);
   if (!reopened.ok) throw new Error('the saved file does not open');
   // A reopen loads the same stories

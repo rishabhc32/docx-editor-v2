@@ -23,6 +23,7 @@ import {
   join,
   localRoom,
   ORGANISER,
+  roomMedia,
   settle,
   surface,
 } from './editor-harness.ts';
@@ -145,9 +146,7 @@ for (const object of KINDS)
       expect(agreesAlone(room, pastedAlone(flavours, false, 1, 3, review, holdsParts), false)).toBe(
         'agrees'
       );
-      checkSaveAndLoad(room.room.document, object.kind, packageOf(FILE), {
-        blobs: (hash) => room.blob(hash),
-      });
+      checkSaveAndLoad(room.room.document, object.kind, packageOf(FILE), roomMedia(room));
 
       expect(olive.handle.session.undo()).toBe(true);
       await settle(16);
@@ -177,9 +176,7 @@ for (const object of KINDS)
       expect(agreesAlone(room, pastedAlone(flavours, true, 0, 4, review, holdsParts), true)).toBe(
         'agrees'
       );
-      checkSaveAndLoad(room.room.document, object.kind, packageOf(FILE), {
-        blobs: (hash) => room.blob(hash),
-      });
+      checkSaveAndLoad(room.room.document, object.kind, packageOf(FILE), roomMedia(room));
 
       const [card] = revisionCards(olive);
       if (card === undefined) throw new Error('no card');
@@ -260,8 +257,6 @@ describe('the same chart and diagram pasted twice in an ordered room', () => {
     const ids = docPrIds(pkg);
     expect(ids).toHaveLength(4);
     expect(new Set(ids).size).toBe(4);
-    checkSaveAndLoad(room.room.document, 'pasted twice', packageOf(FILE), {
-      blobs: (hash) => room.blob(hash),
-    });
+    checkSaveAndLoad(room.room.document, 'pasted twice', packageOf(FILE), roomMedia(room));
   });
 });

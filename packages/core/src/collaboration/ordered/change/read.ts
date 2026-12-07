@@ -107,8 +107,15 @@ export function isForbiddenKey(key: string): boolean {
   return FORBIDDEN_KEYS.has(key);
 }
 
+const PRINTABLE = /^[\x20-\x7E]{0,64}$/;
+
 /** A key as it shows in a path: at most 64 characters, printable ASCII only. */
 export function keyLabel(key: string): string {
+  // Most keys are a model's own field names, which show as they are
+  if (PRINTABLE.test(key)) {
+    return key;
+  }
+
   const short = key.length > 64 ? `${key.slice(0, 64)}...` : key;
   return short.replace(/[^\x20-\x7E]/g, '?');
 }
@@ -152,13 +159,30 @@ export function fieldsOf(
     if (isForbiddenKey(key)) throw new Invalid('forbidden-key', at(path, key));
   for (const key of keys) if (server.has(key)) throw new Invalid('server-field', at(path, key));
   for (const key of keys) if (!known.has(key)) throw new Invalid('unknown-field', at(path, key));
+  return plainFields(value, path);
+}
+
+/**
+ * The fields of a plain object, every key allowed: the caller reads only the keys it knows.
+ */
+export function plainFields(value: unknown, path: string): Fields {
+  if (!isPlainObject(value)) {
+    throw new Invalid('invalid-type', path, 'not an object');
+  }
+
   return {
     path,
     has: (key) => Object.hasOwn(value, key),
     get: (key) => {
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (descriptor === undefined) return undefined;
-      if (!('value' in descriptor)) throw new Invalid('invalid-type', at(path, key), 'accessor');
+      if (descriptor === undefined) {
+        return undefined;
+      }
+
+      if (!('value' in descriptor)) {
+        throw new Invalid('invalid-type', at(path, key), 'accessor');
+      }
+
       return descriptor.value;
     },
   };

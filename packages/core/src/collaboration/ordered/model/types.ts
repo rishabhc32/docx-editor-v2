@@ -28,6 +28,14 @@ export type OrderedItemKind = 'text' | 'atom' | 'zero' | 'mark' | 'open' | 'clos
 /** Whether an item is a unit the view draws: characters or an object. */
 export const isUnit = (item: OrderedItem): boolean => item.kind === 'text' || item.kind === 'atom';
 
+/**
+ * Whether a unit can hold a run format: a unit in a run, or a bare unit with runs in it (a simple
+ * field, whose runs take the format). Any other bare unit (an equation, an element kept whole)
+ * has no run for the format's change record, so a format leaves it as it is, as Word does.
+ */
+export const holdsRunFormat = (item: Pick<OrderedItem, 'bare' | 'pieces'>): boolean =>
+  item.bare !== true || (item.pieces ?? []).some((piece) => piece.node.kind === 'run');
+
 /** A suggestion's decision state. @public */
 export type OrderedSuggestionStatus = 'pending' | 'accepted' | 'rejected';
 
@@ -116,10 +124,13 @@ export type OrderedFormatRecord =
       readonly style?: OrderedStyleWrite;
       /** The suggestion a later format took this record from (policy 2), if any. */
       readonly replaced?: string;
+      /** The suggestions it was taken from before `replaced`, oldest first. */
+      readonly replacedEarlier?: readonly string[];
       /**
-       * A direct format made over pending format records: their suggestions. Word keeps one
-       * record, the face before the first pending format, so a reject of one of them takes this
-       * format away too, as the engine's reject does.
+       * A format with no change record of its own (a direct one, or an `untracked` one) made
+       * over pending format records: their suggestions. Word keeps one record, the face before
+       * the first pending format, so a reject of one of them takes this format away too, as the
+       * engine's reject does.
        */
       readonly over?: readonly string[];
       /**
@@ -140,6 +151,8 @@ export type OrderedFormatRecord =
       readonly fileRecord?: OoxmlElement;
       /** The suggestion a later format took this record from (policy 2), if any. */
       readonly replaced?: string;
+      /** The suggestions it was taken from before `replaced`, oldest first. */
+      readonly replacedEarlier?: readonly string[];
     };
 
 /**
@@ -221,16 +234,30 @@ export interface OrderedElementRecord {
   readonly recordUnchanged?: boolean;
   /** Shown while pending with no change record (a control's value: Word records none). */
   readonly untracked?: boolean;
+  /**
+   * The change that made the record on its author's own pending control (a value): its undo
+   * takes the record off and leaves the control.
+   */
+  readonly change?: string;
   /** Applied only once accepted. */
   readonly acceptedOnly?: boolean;
+  /**
+   * Written by a decision into its table (`change/settle-columns.ts`): applied whatever its
+   * suggestion's status, as the engine's table holds the decision once it is made.
+   */
+  readonly settled?: boolean;
   /** A table record: the spaces of the table's cells that showed when it was taken. */
   readonly tableCells?: readonly string[];
   /** The suggestion a later change of the same properties took this record from (policy 2). */
   readonly replaced?: string;
+  /** The suggestions it was taken from before `replaced`, oldest first. */
+  readonly replacedEarlier?: readonly string[];
   /**
-   * A direct change made over pending records of the same properties: their suggestions. Word
-   * keeps one record, the properties before the first pending change, so a reject of one of
-   * them takes this change away too, as the engine's reject does.
+   * A direct change, or a column's lent width or grid, made over pending records of the same
+   * properties: their suggestions. Word keeps one record, the properties before the first
+   * pending change, so a reject of one of them takes a direct change away too, as the engine's
+   * reject does; the engine lent the column from that record too, so a lent width or grid stays
+   * lent (a lent grid's `element` keeps the record's original as the engine split it).
    */
   readonly over?: readonly string[];
   /**
@@ -256,6 +283,8 @@ export interface OrderedParagraphOpRecord {
   readonly untracked?: boolean;
   /** The suggestion a later change of the same properties took this record from (policy 2). */
   readonly replaced?: string;
+  /** The suggestions it was taken from before `replaced`, oldest first. */
+  readonly replacedEarlier?: readonly string[];
   /** A direct press made over pending records of the paragraph's properties: as for an element. */
   readonly over?: readonly string[];
 }
@@ -317,6 +346,12 @@ export interface OrderedItemLabels {
   cancelledFmts: readonly OrderedFormatRecord[];
   /** Property records (marks and container open items), applied in `seq` order. */
   props: readonly OrderedPropertyRecord[];
+  /**
+   * The width records a column lent from this cell, once its author took the column back. They
+   * draw nothing and hold no card; the column's cells give their width back by them, as a reject
+   * does (the editor alone withdraws its own pending column by rejecting it).
+   */
+  takenBackLendings: readonly OrderedElementRecord[];
   /** A move's name: it links the struck source and the inserted destination. */
   move: string | null;
   /** Taken back by its own author: it never existed for anyone else. */
@@ -357,8 +392,8 @@ export interface OrderedItemSummary {
 
 /**
  * One item. Fields other than the labels never change once the item is in a story. Nothing is
- * removed or moved: struck text that is accepted, and inserted text that is rejected, stay in
- * the list, hidden.
+ * removed: struck text that is accepted, and inserted text that is rejected, stay in the list,
+ * hidden. Only a loose run of words moves, into the next paragraph (`moveItems`, design D1).
  *
  * @public
  */
@@ -394,13 +429,14 @@ export interface OrderedItem
   /** Text inside a field instruction. */
   readonly instr?: boolean;
   /**
-   * Reserved for a compaction that folds decided labels into the item, so its paragraph is
-   * drawn again. Nothing sets it yet.
+   * The file labelled it at load (a revision record its loaded paragraph or block shows), so
+   * they are drawn again from the items, also once a take-back took the labels off.
    */
   readonly rebuilt?: boolean;
   /**
-   * A control's prompt unit, or (on an open item) a control that shows one, or the mark of a
-   * paragraph of a block control's prompt of two or more paragraphs.
+   * A control's prompt unit, or (on an open item) a control that shows one or sits in another
+   * control's prompt, or the mark of a paragraph of a block control's prompt of two or more
+   * paragraphs.
    */
   readonly prompt?: boolean;
   /** Open and close items: the container kind. */
@@ -504,6 +540,11 @@ export interface OrderedRevisionIds {
   readonly attributesByRole: Map<string, readonly OoxmlAttribute[]>;
   /** Every revision `w:id` the loaded parts hold. */
   readonly fileIds: Set<string>;
+  /**
+   * The suggestions a change gave another attribution (`setAttribution`), each with the one it
+   * had before, which the file's own marks carry: compose writes the new one on them.
+   */
+  readonly reattributed: Map<string, OrderedAttribution>;
 }
 
 /** One step of an undo record: how to take back one write. @public */
@@ -524,8 +565,9 @@ export interface OrderedUnitRange {
 /** The whole document: its stories, its suggestions, and the indexes over them. @public */
 export interface OrderedDocument {
   /**
-   * The room's Word file number the document was loaded from. Every space a load makes holds
-   * it, so an address from another Word file of the room never resolves here (design D8).
+   * The room's file number the document was loaded from. Every space a load makes holds it, so
+   * an address from another file of the room never resolves here (design D8). A checkpoint of
+   * version 6 keeps it, so after a close it is not the room's current file number.
    */
   readonly file: number;
   readonly stories: Map<string, OrderedStory>;
@@ -591,6 +633,18 @@ export interface OrderedDocument {
    * records). Load writes it; only a decision changes their suggestions.
    */
   readonly partRevisions: Map<string, OrderedPartRevision>;
+  /**
+   * The person of each namespace whose changes the document applied, which `orderedUnitTyper`
+   * names: the apply writes it inside an undo record, a checkpoint's load for each namespace that
+   * typed.
+   */
+  readonly namespaces: Map<string, OrderedPerson>;
+  /**
+   * The highest counter of each namespace whose changes the document applied (a change id is
+   * `<namespace>:<counter>`). A sender never uses a counter twice, so the room refuses a change
+   * at or under the counter its file holds (design D14). The apply raises it inside an undo record.
+   */
+  readonly lastCounters: Map<string, number>;
   /** While an edit runs inside an undo record: how to take back each write, in order. */
   undo: OrderedUndoStep[] | null;
 }

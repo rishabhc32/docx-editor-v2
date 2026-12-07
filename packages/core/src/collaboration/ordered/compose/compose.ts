@@ -2,7 +2,7 @@
 
 import { parentNodeOf, findNode } from '../../../store/package/ooxml-edit.ts';
 import type { OoxmlNode, OoxmlPart } from '../../../store/package/ooxml-tree.ts';
-import { isHidden, itemAt, storyNamed } from '../model/document.ts';
+import { isHidden, itemAt, statusOf, storyNamed } from '../model/document.ts';
 import {
   tokenSpace,
   type OrderedDocument,
@@ -12,15 +12,22 @@ import {
 import { composeBlocks, isBlockToken, isLeftOut, joinsNothing, showsPastJoin } from './blocks.ts';
 import {
   ComposeContext,
-  type HeldTakeovers,
+  type ComposeOptions,
   type OrderedComposeOptions,
   type OrderedRetainedPrompt,
   type OrderedViewParagraph,
 } from './context.ts';
 import { isNotesStory, notesWithHiddenReferences } from './note-references.ts';
 import { withStoryBlocks } from './paragraph-ops.ts';
-import { composeParagraph, hideBlockPrompt, viewOfParagraph } from './paragraph.ts';
+import {
+  composeParagraph,
+  hideBlockPrompt,
+  keepGonePrompts,
+  viewOfParagraph,
+} from './paragraph.ts';
 import { withControlRecords, withRestoredPrompts } from './prompts.ts';
+import { isTextBoxStoryName } from '../model/text-boxes.ts';
+import { documentVersion } from '../model/undo-record.ts';
 
 /** A composed story. @public */
 export interface OrderedComposedStory {
@@ -64,18 +71,15 @@ interface StoryDrawing {
   readonly composed: OrderedComposedStory;
   /** The emptied controls a decision on a suggestion emptied. */
   readonly decisionEmptied: ReadonlySet<string>;
-  /** The takeovers each change record holds, by the record's node id. */
-  readonly takeovers: ReadonlyMap<string, HeldTakeovers>;
+  /** Controls whose value record the words a reject took away stated. */
+  readonly stale: ReadonlySet<string>;
 }
 
 /** A story's drawing. */
-function composeStory(
-  doc: OrderedDocument,
-  name: string,
-  options: OrderedComposeOptions
-): StoryDrawing {
+function composeStory(doc: OrderedDocument, name: string, options: ComposeOptions): StoryDrawing {
   const ctx = new ComposeContext(doc, storyNamed(doc, name), options);
   const { children, paragraphs } = composeBlocks(ctx);
+  keepGonePrompts(ctx);
   const composed = {
     children,
     paragraphs,
@@ -83,7 +87,11 @@ function composeStory(
     reached: ctx.reached,
     prompts: ctx.prompts,
   };
-  return { composed, decisionEmptied: ctx.decisionEmptied, takeovers: ctx.takeovers };
+  return {
+    composed,
+    decisionEmptied: ctx.decisionEmptied,
+    stale: ctx.stale,
+  };
 }
 
 /**
@@ -98,26 +106,97 @@ export function composeOrderedPart(
   name: string,
   options: OrderedComposeOptions = {}
 ): { readonly part: OoxmlPart; readonly composed: OrderedComposedStory } {
-  const { part, composed } = composeStoryPart(doc, name, options);
-  return { part, composed };
+  return composeStoryPart(doc, name, options);
 }
 
-/** A story's part as {@link composeOrderedPart} composes it, and the takeovers its records hold. */
+/** A story's part as {@link composeOrderedPart} composes it, with the engine's own options. */
 export function composeStoryPart(
   doc: OrderedDocument,
   name: string,
-  options: OrderedComposeOptions = {}
-): {
-  readonly part: OoxmlPart;
-  readonly composed: OrderedComposedStory;
-  readonly takeovers: ReadonlyMap<string, HeldTakeovers>;
-} {
-  const { composed, decisionEmptied, takeovers } = composeStory(doc, name, options);
+  options: ComposeOptions = {}
+): { readonly part: OoxmlPart; readonly composed: OrderedComposedStory } {
+  const { composed, decisionEmptied, stale } = composeStory(doc, name, options);
   let part = withStoryBlocks(storyNamed(doc, name).part, composed.children);
-  part = withRestoredPrompts(doc, part, composed.emptied, decisionEmptied);
-  part = withControlRecords(part, composed.reached);
-  return { part, composed, takeovers };
+
+  // A prompt's records show their decisions as the rest of the drawing does
+  const status = (suggestion: string) => {
+    const now = statusOf(doc, suggestion);
+    return now === 'pending' && options.pending === 'reject' ? 'rejected' : now;
+  };
+  part = withRestoredPrompts(doc, part, composed.emptied, decisionEmptied, status);
+  part = withControlRecords(part, composed.reached, stale);
+  return { part, composed };
 }
+
+/** What a package and a publish take of a story's compose. */
+export interface OrderedStoryPart {
+  readonly part: OoxmlPart;
+  /** Placeholder blocks the caller writes to the glossary. */
+  readonly prompts: readonly OrderedRetainedPrompt[];
+}
+
+/** A story part an open's check composed, and the next node id before and after it. */
+interface CheckedStoryPart extends OrderedStoryPart {
+  readonly from: number;
+  readonly to: number;
+}
+
+/**
+ * The story parts an open's check composed, by the document's version (`documentVersion`), then
+ * by story: each is given once, to the next compose of its story, then dropped. The document's
+ * next write gives it a new version and drops the rest. Kept without the view, which is the large
+ * part.
+ */
+const CHECKED = new WeakMap<object, Map<string, CheckedStoryPart>>();
+
+/**
+ * Compose every story as a package does, and keep each part for the next compose of its story:
+ * an open checks that a file's list composes, and its first document then costs no compose more.
+ * The node ids go back, as when nothing was composed.
+ *
+ * @throws as compose does.
+ */
+export function composeEveryStory(doc: OrderedDocument): void {
+  const next = doc.composeIds.next;
+  const checked = new Map<string, CheckedStoryPart>();
+  try {
+    for (const name of doc.stories.keys()) {
+      // A text box's story is drawn into its object, in its host's story
+      if (isTextBoxStoryName(name)) {
+        continue;
+      }
+
+      const from = doc.composeIds.next;
+      const { part, composed } = composeStoryPart(doc, name, PART_ONLY);
+      const to = doc.composeIds.next;
+      checked.set(name, { part, prompts: composed.prompts, from, to });
+    }
+  } finally {
+    doc.composeIds.next = next;
+  }
+
+  CHECKED.set(documentVersion(doc), checked);
+}
+
+/**
+ * A story's part as {@link composeStoryPart} gives it, drawn without the view: the part an open's
+ * check composed when the document and its next node id are as they were then, the same part.
+ */
+export function storyPart(doc: OrderedDocument, name: string): OrderedStoryPart {
+  const checked = CHECKED.get(documentVersion(doc));
+  const kept = checked?.get(name);
+  if (kept !== undefined && kept.from === doc.composeIds.next) {
+    checked?.delete(name);
+    doc.composeIds.next = kept.to;
+    return kept;
+  }
+
+  const { part, composed } = composeStoryPart(doc, name, PART_ONLY);
+  return { part, prompts: composed.prompts };
+}
+
+/** A drawing whose view lists no units: the caller takes only the part. */
+const PART_ONLY: ComposeOptions = { partOnly: true };
 
 /** Shown paragraphs in a story: the tree's mark count. O(1). @public */
 export function orderedParagraphCount(doc: OrderedDocument, name: string): number {

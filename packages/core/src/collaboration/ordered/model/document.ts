@@ -8,9 +8,11 @@ import { createOrderedResources } from './resources.ts';
 import {
   loadedSpace,
   type OrderedDocument,
+  type OrderedElementRecord,
   type OrderedItem,
   type OrderedItemAddress,
   type OrderedItemSummary,
+  type OrderedPropertyRecord,
   type OrderedStory,
   type OrderedSuggestion,
   type OrderedSuggestionStatus,
@@ -19,7 +21,7 @@ import {
 import type { OoxmlPart } from '../../../store/package/ooxml-tree.ts';
 
 /**
- * A new, empty document, for the room's Word file `file` (0 when the room has no numbers).
+ * A new, empty document, for the room's file `file` (0 when the room has no numbers).
  *
  * @throws RangeError when `file` is not a safe integer from 0.
  * @public
@@ -37,7 +39,12 @@ export function createOrderedDocument(file = 0): OrderedDocument {
     counters: { suggestion: 0, insertion: 0, seq: 0 },
     runShells: new Map(),
     originals: new Map(),
-    revisionIds: { byRole: new Map(), attributesByRole: new Map(), fileIds: new Set() },
+    revisionIds: {
+      byRole: new Map(),
+      attributesByRole: new Map(),
+      fileIds: new Set(),
+      reattributed: new Map(),
+    },
     placeholders: new Map(),
     movesWithRanges: new Set(),
     composeIds: { next: 1 },
@@ -48,6 +55,8 @@ export function createOrderedDocument(file = 0): OrderedDocument {
     numbering: null,
     resources: createOrderedResources(),
     partRevisions: new Map(),
+    namespaces: new Map(),
+    lastCounters: new Map(),
     undo: null,
   };
 }
@@ -76,6 +85,7 @@ export function createOrderedItem(init: OrderedItemInit): OrderedItem {
     fmts: NONE,
     cancelledFmts: NONE,
     props: NONE,
+    takenBackLendings: NONE,
     move: null,
     retracted: false,
     gone: false,
@@ -99,6 +109,32 @@ export function statusOf(
 /** Whether `id` names a pending suggestion. */
 export const isPending = (doc: OrderedDocument, id: string | null): id is string =>
   id !== null && statusOf(doc, id) === 'pending';
+
+/** The innermost pending new row or cell around an item, or null. */
+export function innermostNewContainer(doc: OrderedDocument, item: OrderedItem): string | null {
+  for (let k = item.within.by.length - 1; k >= 0; k -= 1) {
+    const id = item.within.by[k] ?? null;
+    if (isPending(doc, id)) {
+      return id;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * The pending suggestion that inserted an item, if any: its own, else the innermost new row or
+ * cell around it. Word marks a new row and its cells' paragraph marks, not the cells, so a cell
+ * loads with no inserter of its own; the host reads the row as covering its paragraphs whole
+ * (`isInside`), so a change on the cell or in its text sits inside the row.
+ */
+export function inserter(doc: OrderedDocument, item: OrderedItem): string | null {
+  if (isPending(doc, item.by)) {
+    return item.by;
+  }
+
+  return innermostNewContainer(doc, item);
+}
 
 /** Whether `id` names a pending suggestion that someone other than `maker` made. */
 export const pendingByOther = (
@@ -142,8 +178,6 @@ export function pendingBy(
  * container went, its author took it back, the suggestion that inserted it was rejected, or a
  * suggestion that struck it was accepted. Pending struck text shows struck, and pending
  * inserted text shows inserted.
- *
- * @public
  */
 export function isHidden(doc: OrderedDocument, item: OrderedItem): boolean {
   if (item.gone || item.retracted) return true;
@@ -167,10 +201,19 @@ export function isHidden(doc: OrderedDocument, item: OrderedItem): boolean {
  * A close or open item Enter put inside a link or a control to split it (its space is not the
  * container's). A decision on the Enter keeps the two containers, as the engine and a reopened
  * Word file do; only taking the Enter back (its author's, or the organiser's undo of a direct
- * Enter) leaves one container again. When the container itself goes, both halves go.
+ * Enter) leaves one container again, unless something that shows lies between the halves
+ * (`keepSplitPartsApart`). When the container itself goes, both halves go.
  */
 export function isSplitEdge(item: OrderedItem): boolean {
   return (item.kind === 'open' || item.kind === 'close') && item.space !== item.pair;
+}
+
+/**
+ * The suggestion that inserted a container, or null. The edge Enter put in to split a control
+ * carries the Enter's suggestion, which is no insertion of the control.
+ */
+export function controlInserter(open: OrderedItem): string | null {
+  return isSplitEdge(open) ? null : open.by;
 }
 
 /** Whether the unit's insertion was taken back: by its author, or a direct edit's revert. */
@@ -238,7 +281,10 @@ export function widthOf(item: OrderedItem): number {
   }
 }
 
-/** Whether any label names a suggestion (or the item went), so its paragraph is drawn again. */
+/**
+ * Whether any label names a suggestion (or the item went, or the file labelled it), so its
+ * paragraph is drawn again.
+ */
 export function isLabelled(item: OrderedItem): boolean {
   return (
     item.by !== null ||
@@ -286,12 +332,30 @@ export function addOrderedStory(
   items: readonly OrderedItem[]
 ): OrderedStory {
   if (doc.stories.has(name)) throw new RangeError(`The story ${name} is already loaded.`);
+  return indexOrderedStory(doc, { name, part, tree: orderedStoryTree(doc, items) });
+}
+
+/** A story's tree of new items, in order, summed by `doc`. */
+export function orderedStoryTree(
+  doc: OrderedDocument,
+  items: readonly OrderedItem[]
+): SumTree<OrderedItem, OrderedItemSummary> {
   for (const item of items) if (item.leaf !== undefined) throw new OrderedRefusal('item-in-tree');
-  const tree = new SumTree<OrderedItem, OrderedItemSummary>(summaryOps(doc), items);
-  const story: OrderedStory = { name, part, tree, spaces: new Map() };
-  for (const item of items) indexItem(doc, story, item);
-  doc.stories.set(name, story);
-  return story;
+  return new SumTree<OrderedItem, OrderedItemSummary>(summaryOps(doc), items);
+}
+
+/** A story with its tree, its items indexed, put in the document. */
+export function indexOrderedStory(
+  doc: OrderedDocument,
+  story: Omit<OrderedStory, 'spaces'>
+): OrderedStory {
+  const indexed: OrderedStory = { ...story, spaces: new Map() };
+  for (const item of indexed.tree.items()) {
+    indexItem(doc, indexed, item);
+  }
+
+  doc.stories.set(indexed.name, indexed);
+  return indexed;
 }
 
 /** The story by name, or a refusal. */
@@ -299,15 +363,6 @@ export function storyNamed(doc: OrderedDocument, name: string): OrderedStory {
   const story = doc.stories.get(name);
   if (!story) throw new OrderedRefusal('unknown-story', name);
   return story;
-}
-
-/** The story that holds an address's space, or null. */
-export function storyOfAddress(
-  doc: OrderedDocument,
-  address: OrderedItemAddress
-): OrderedStory | null {
-  for (const story of doc.stories.values()) if (story.spaces.has(address.space)) return story;
-  return null;
 }
 
 /** The main document's story, or null when the list has none. */
@@ -400,6 +455,19 @@ export function suggestionsOf(item: OrderedItem): Set<string> {
   return ids;
 }
 
+/**
+ * Whether suggestion `id` writes a change record on an item: a format or a property record. One
+ * shown with no change record of its own writes nothing Word could decide.
+ */
+export const writesRecord = (item: OrderedItem, id: string): boolean =>
+  [...item.fmts, ...item.props].some(
+    (record) => record.suggestion === id && !('untracked' in record && record.untracked === true)
+  );
+
+/** A column's width lent from a cell: Word writes no change record for it. */
+export const isLentWidth = (record: OrderedPropertyRecord): record is OrderedElementRecord =>
+  record.kind === 'element' && record.target === 'tcPr' && record.untracked === true;
+
 /** Put an item in an index's entry. */
 function addTo(index: Map<string, Set<OrderedItem>>, key: string, item: OrderedItem): void {
   let set = index.get(key);
@@ -425,6 +493,12 @@ function ownEditsOf(item: OrderedItem): Set<string> {
   if (item.taken) changes.add(item.taken);
   for (const record of item.fmts)
     if (record.kind === 'properties' && record.change !== undefined) changes.add(record.change);
+  for (const record of item.props) {
+    if (record.kind === 'element' && record.change !== undefined) {
+      changes.add(record.change);
+    }
+  }
+
   return changes;
 }
 

@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A row height on a row with no w:trPr, in a table whose w:tblPrChange records a change, was anchored on the row's own w:tblPrEx, which copied every table property, also the values that pending record set. A reject of the record left those values on the row: after a person's table alignment and row height, Reject All left that row aligned, in the editor alone and in the file an ordered room saves.",
+  "after": "The row's anchor leaves out each table property the table's pending w:tblPrChange changes, so the record keeps it alone. A reject or an accept drops the anchor, and the row has no w:tblPrEx it did not have before.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. The anchor is written at apply time and at compose time, so a replayed room writes the new form; only the saved Word file and decisions on such a row change.",
+  "tests": [
+    "packages/core/src/store/__tests__/revision-table-row-height-authors.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/row-height-table-record.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-row-height-reopen.test.ts"
+  ],
+  "changeset": "row-height-anchor-pending-table-value",
+  "migration": null
+}

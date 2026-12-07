@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A party's take-back of their own new note left the organiser's direct words in it shown, and settled them into the next note that shows, which could be another person's new note.",
+  "after": "The take-back marks the note's shown words gone with it, as a decision that hides a note's last reference does, so the note goes whole and the next note keeps its words.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy applies the change log with the same code version, so the copies agree. Checkpoints do not change. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/notes.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-notes.test.ts"
+  ],
+  "changeset": "ordered-note-take-back",
+  "migration": null
+}

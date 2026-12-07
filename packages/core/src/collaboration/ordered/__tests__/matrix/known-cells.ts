@@ -2,12 +2,8 @@
 // its kinds, not all, so its cells are listed by name.
 
 /** Mix cells where typing or Enter moves a bookmark start in front of other markers. */
-export const BOOKMARK_TYPING: readonly string[] = (
-  'comment+bookmark comment+emptymark dropprompt+bookmark dropprompt+emptymark ' +
-  'ptab+bookmark ptab+emptymark '
-)
-  .trim()
-  .split(' ');
+export const BOOKMARK_TYPING: readonly string[] =
+  'comment+bookmark comment+emptymark dropprompt+bookmark ptab+bookmark ptab+emptymark'.split(' ');
 
 /** Mix cells where a deletion of both kinds strikes a control's prompt. */
 export const PROMPT_DELETE_BOTH: readonly string[] = (
@@ -52,7 +48,6 @@ export const PROMPT_IN_CONTAINER: readonly string[] = [
   'dropprompt in bookmark',
   'dropprompt in comment',
   'dropprompt in gallery',
-  'dropprompt in group',
   'dropprompt in link',
   'dropprompt in plain',
   'dropprompt in rich',

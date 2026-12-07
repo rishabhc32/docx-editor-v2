@@ -20,13 +20,13 @@ export class OrderedFrameError extends Error {
   }
 }
 
-/** The host could not give the room's Word file. */
-export class OrderedWordFileUnavailable extends Error {
+/** The host could not give the room's file or the base it names. */
+export class OrderedRoomFileUnavailable extends Error {
   constructor(cause: unknown) {
     super(
-      `the room's Word file could not be read: ${cause instanceof Error ? cause.name : typeof cause}`
+      `the room's file could not be read: ${cause instanceof Error ? cause.name : typeof cause}`
     );
-    this.name = 'OrderedWordFileUnavailable';
+    this.name = 'OrderedRoomFileUnavailable';
   }
 }
 

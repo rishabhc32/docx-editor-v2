@@ -8,9 +8,14 @@ import {
   type OoxmlNode,
 } from '../../../store/package/ooxml-tree.ts';
 import { withDeletedTextRestored } from '../../../store/store/revision-rebuild-helpers.ts';
+import {
+  recordStatesText,
+  storesValueRecord,
+} from '../../../store/store/tracked-content-control-value.ts';
 import { build, textNode } from '../../../store/store/tree-op-tracked.ts';
+import { MOVE_RANGE } from '../load/moves.ts';
 import { isSplitEdge, movedAwayBy, statusOf } from '../model/document.ts';
-import { REVISION_ROLE } from '../model/revision-ids.ts';
+import { fileMark, REVISION_ROLE } from '../model/revision-ids.ts';
 import {
   isUnit,
   type OrderedFieldPiece,
@@ -19,17 +24,18 @@ import {
   type OrderedPropertyRecord,
 } from '../model/types.ts';
 import {
+  attributeOf,
   childWhere,
+  fieldCharBalance,
   isRunProperties,
   isWml,
   renamed,
   withChildren,
   withId,
-  wmlAttribute,
 } from '../ooxml-nodes.ts';
 import type { ComposeContext } from './context.ts';
 import { isNotesStory } from './note-references.ts';
-import { faceAfter, containerPropertiesAfter } from './properties.ts';
+import { containerPropertiesAfter, drawnFormats, faceAfter } from './properties.ts';
 import { keptLinkEdges } from './kept-links.ts';
 import { hidePrompt } from './prompts.ts';
 import { withTextBoxContent } from './text-boxes.ts';
@@ -42,12 +48,10 @@ interface Box {
   hadUnits: boolean;
   /** A unit shows in it (struck or not): markers alone are no content. */
   drawn: boolean;
-  /** A decision changed whether a unit in it reads as text. */
-  reached: boolean;
   /** A decision on a suggestion took a unit in it away (`ComposeContext.decidedAway`). */
   decided: boolean;
-  /** A unit in it shows struck by a pending suggestion. */
-  struck: boolean;
+  /** What its units tell its value record, when it is a control or inside one. */
+  readonly signs: ValueSigns;
   /** The pending insertion of a new control, drawn as one `w:ins` around the control. */
   cover?: string;
 }
@@ -90,6 +94,45 @@ function hasFieldChar(node: OoxmlNode, type: string, depth = 0): boolean {
   return node.children.some((c) => hasFieldChar(c, type, depth + 1));
 }
 
+/** The run content that makes a run part of a field's shown result, as the engine counts it. */
+const RESULT_CONTENT = new Set(['text', 'deletedText', 'tab', 'hardBreak', 'textValue']);
+
+/**
+ * Which pieces of a whole complex field an edit's format reaches, as the engine's
+ * `formatRunIds`: the runs of the outer field's result that hold a text, a tab or a break, else
+ * the run of its own separator, else its begin run. The runs of the fields nested in it never
+ * take it.
+ */
+export function formatRunsOf(pieces: readonly OrderedFieldPiece[]): boolean[] {
+  const formatted = pieces.map(() => false);
+  let depth = 0;
+  let separate = -1;
+  for (const [k, piece] of pieces.entries()) {
+    if (piece.node.kind !== 'run') {
+      continue;
+    }
+
+    for (const child of piece.node.children) {
+      depth += fieldCharBalance(child);
+      if (depth !== 1) {
+        continue;
+      }
+
+      if (separate < 0 && hasFieldChar(child, 'separate')) {
+        separate = k;
+      } else if (separate >= 0 && RESULT_CONTENT.has(child.kind)) {
+        formatted[k] = true;
+      }
+    }
+  }
+
+  if (!formatted.includes(true)) {
+    formatted[Math.max(separate, 0)] = true;
+  }
+
+  return formatted;
+}
+
 /** A box for the paragraph (`open` null) or for an inline container. */
 function newBox(open: OrderedItem | null, cover: string | null = null): Box {
   return {
@@ -97,9 +140,8 @@ function newBox(open: OrderedItem | null, cover: string | null = null): Box {
     children: [],
     hadUnits: false,
     drawn: false,
-    reached: false,
     decided: false,
-    struck: false,
+    signs: noSigns(),
     ...(cover === null ? {} : { cover }),
   };
 }
@@ -120,19 +162,93 @@ function fieldPassengers(buffer: readonly OrderedItem[]): Map<string, OrderedIte
   return passengers;
 }
 
-/** A unit in the boxes: the innermost held it; each one it shows in, reached or struck. */
+/** A move range marker: its range (its half and `w:id`) and whether it starts it. */
+function moveRangeEdge(
+  item: OrderedItem
+): { readonly range: string; readonly start: boolean } | null {
+  const node = item.moveRange ? item.node : undefined;
+  if (!node || node.kind === 'textValue') {
+    return null;
+  }
+
+  const match = MOVE_RANGE.exec(node.localName);
+  if (!match) {
+    return null;
+  }
+
+  return { range: `${match[1]}:${attributeOf(node, 'id') ?? ''}`, start: match[2] === 'Start' };
+}
+
+/**
+ * The markers of a move that are passed over: where two ranges of one move meet with nothing
+ * drawn between them, as when a decision took out the words that split the move, and around a
+ * range with no moved word drawn in it, as when its words all went (a prompt shown again in their
+ * place is no moved word). Every pending move has range marker items (`model/move-ranges.ts`).
+ */
+function emptyMoveEdges(ctx: ComposeContext, buffer: readonly OrderedItem[]): Set<OrderedItem> {
+  const empty = new Set<OrderedItem>();
+  if (ctx.doc.movesWithRanges.size === 0) {
+    return empty;
+  }
+
+  const drawn = buffer.filter((item) => item.kind !== 'mark' && !ctx.gone(item));
+
+  // A range's end with its next start next to it: one range goes on
+  let before: OrderedItem | null = null;
+  for (const item of drawn) {
+    const edge = moveRangeEdge(item);
+    const previous = before === null ? null : moveRangeEdge(before);
+    const meets = edge?.start === true && previous?.range === edge.range && !previous.start;
+    if (before !== null && meets) {
+      empty.add(before).add(item);
+    }
+
+    before = item;
+  }
+
+  // The start of each range open here, while no moved word is drawn after it
+  const wordless = new Map<string, OrderedItem>();
+  for (const item of drawn) {
+    const edge = empty.has(item) ? null : moveRangeEdge(item);
+    if (edge === null) {
+      if (item.move !== null) {
+        wordless.clear();
+      }
+    } else if (edge.start) {
+      wordless.set(edge.range, item);
+    } else {
+      const start = wordless.get(edge.range);
+      if (start !== undefined) {
+        empty.add(start).add(item);
+      }
+
+      wordless.delete(edge.range);
+    }
+  }
+
+  return empty;
+}
+
+/**
+ * A unit in the boxes: the innermost held it, and what it tells a value record (a box tells the
+ * box around it when it closes); each one it shows in, or a decision took it away from.
+ */
 function noteUnit(ctx: ComposeContext, boxes: readonly Box[], item: OrderedItem): void {
   const innermost = boxes[boxes.length - 1];
-  if (innermost) innermost.hadUnits = true;
+  if (!innermost) {
+    return;
+  }
 
-  // A decided insertion or deletion reaches every control around it
-  if (ctx.decided(item)) for (const b of boxes) b.reached = true;
-  if (ctx.decidedAway(item)) for (const b of boxes) b.decided = true;
-  if (ctx.gone(item)) return;
-  const struck = ctx.struckBy(item) !== null;
+  innermost.hadUnits = true;
+  if (boxes.some((b) => b.open?.token === 'sdt')) {
+    noteValueSigns(ctx, innermost.signs, item);
+  }
+
+  const decided = ctx.decidedAway(item);
+  const drawn = !ctx.gone(item);
   for (const b of boxes) {
-    b.drawn = true;
-    if (struck) b.struck = true;
+    b.decided ||= decided;
+    b.drawn ||= drawn;
   }
 }
 
@@ -147,15 +263,15 @@ export function composeInline(ctx: ComposeContext, buffer: readonly OrderedItem[
   let current: RunBuild | null = null;
   const passengers = fieldPassengers(buffer);
   const carried = new Set<OrderedItem>();
+  const empty = emptyMoveEdges(ctx, buffer);
 
   // A rejected new link that still holds something stays, as in Word
   const kept = keptLinkEdges(ctx, buffer);
   const hidden = (item: OrderedItem): boolean => ctx.gone(item) && !kept.has(item);
   const flushText = (build: RunBuild): void => {
     if (!build.text) return;
-    build.content.push(
-      textElement(ctx, build.text, build.textShell, build.deleted, build.textHomed)
-    );
+    const text = textElement(ctx, build.text, build.textShell, build.deleted, build.textHomed);
+    build.content.push(text);
     build.text = '';
   };
   const flush = (): void => {
@@ -185,11 +301,23 @@ export function composeInline(ctx: ComposeContext, buffer: readonly OrderedItem[
     }
 
     if (isUnit(item)) noteUnit(ctx, boxes, item);
-    if (ctx.gone(item)) continue;
+    if (ctx.gone(item) || empty.has(item)) {
+      continue;
+    }
+
     if (item.kind === 'zero' && !item.inRun) {
       flush();
-      if (item.node && item.moveRange) box().children.push(item.node);
-      else if (item.node) place(ctx, box().children, decidedRunShell(ctx, item, item.node), item);
+      if (item.node && item.moveRange) {
+        // A range start says who moved, as the move's wrappers do; its end has only a `w:id`
+        const by = moveRangeEdge(item)?.start === true ? item.by : null;
+        const node = item.node;
+        box().children.push(
+          by === null || node.kind === 'textValue' ? node : fileMark(ctx.doc, node, by)
+        );
+      } else if (item.node) {
+        place(ctx, box().children, decidedRunShell(ctx, item, item.node), item);
+      }
+
       continue;
     }
 
@@ -248,7 +376,7 @@ export function composeInline(ctx: ComposeContext, buffer: readonly OrderedItem[
     if (done) closeBox(ctx, done, box());
   }
 
-  return withMoveRanges(ctx, box().children);
+  return box().children;
 }
 
 /** The `w:sdtPr` keys a change of a control's title, tag or lock sets: no value. */
@@ -257,13 +385,14 @@ const METADATA_KEYS = new Set(
 );
 
 /**
- * A record of a control's value (its words, a list's last value, a date, a check box), not only
- * of its title, tag or lock: the value records follow the text the control shows.
+ * A record of a control's value (a list's last value, a date, a check box), not only of its
+ * title, tag or lock: the value records follow the text the control shows. A record of its words
+ * alone sets none: a value proposed over a prompt keeps the record the control stores.
  */
 function isValueRecord(record: OrderedPropertyRecord): boolean {
   if (record.target !== 'sdtPr') return false;
   const merge = record.kind === 'element' ? record.merge : undefined;
-  return merge === undefined || merge.length === 0 || merge.some((key) => !METADATA_KEYS.has(key));
+  return merge === undefined || merge.some((key) => !METADATA_KEYS.has(key));
 }
 
 /**
@@ -271,14 +400,96 @@ function isValueRecord(record: OrderedPropertyRecord): boolean {
  * control (the engine's tracked control and Word's `w:ins` around `w:sdt`), so a reject takes
  * the control with its words. Not for a control an Enter split: a decision keeps both halves.
  */
-function coverOf(ctx: ComposeContext, open: OrderedItem): string | null {
+export function coverOf(ctx: ComposeContext, open: OrderedItem): string | null {
   if (open.token !== 'sdt' || isSplitEdge(open) || open.by === null) return null;
   if (ctx.covered.has(open.by)) return null;
   return ctx.insertedBy(open);
 }
 
+/**
+ * What the units of a control tell its value record (`noteValueRecord`): an inline control's
+ * box, a block's builder, a paragraph's drawing.
+ */
+export interface ValueSigns {
+  /** A decision changed whether a unit in it reads as text (`ComposeContext.decided`). */
+  reached: boolean;
+  /** A unit in it shows struck by a pending suggestion. */
+  struck: boolean;
+  /** A unit in it shows, neither struck nor a suggestion's insertion. */
+  own: boolean;
+  /** A unit in it shows as a suggestion's insertion an accept decided. */
+  accepted: boolean;
+  /** The words of insertions a reject took away in it. */
+  rejected: string;
+}
+
+/** Signs of no unit. */
+export const noSigns = (): ValueSigns => ({
+  reached: false,
+  struck: false,
+  own: false,
+  accepted: false,
+  rejected: '',
+});
+
+/** Note what one unit tells a value record. */
+export function noteValueSigns(ctx: ComposeContext, signs: ValueSigns, item: OrderedItem): void {
+  signs.reached ||= ctx.decided(item);
+  signs.rejected += ctx.rejectedWords(item);
+  if (ctx.gone(item)) {
+    return;
+  }
+
+  const struck = ctx.struckBy(item) !== null;
+  const accepted = ctx.acceptedInsertion(item);
+  signs.struck ||= struck;
+  signs.accepted ||= !struck && accepted;
+  signs.own ||= !struck && !accepted && ctx.insertedBy(item) === null;
+}
+
+/** Note what the units of a part (a box, a paragraph) told its value record, in `into`. */
+export function mergeSigns(into: ValueSigns, from: ValueSigns): void {
+  into.reached ||= from.reached;
+  into.struck ||= from.struck;
+  into.own ||= from.own;
+  into.accepted ||= from.accepted;
+  into.rejected += from.rejected;
+}
+
+/**
+ * Keep a control's value record in step with what it shows (`ComposeContext.reached`), as the
+ * engine reads it back after a decision: a decision reached it or emptied it; it has a value
+ * record that shows and no pending deletion (a record taken back, a direct edit undone, is
+ * none); or words that filled it beside a record it stores were accepted and show unstruck
+ * (`newWordsBesideRecord`): the suggestion that strikes them keeps or moves the record. A record
+ * the words a reject took away stated is stale (`ComposeContext.stale`). `control` is the control
+ * as drawn.
+ */
+export function noteValueRecord(
+  ctx: ComposeContext,
+  open: OrderedItem,
+  control: OoxmlElement,
+  signs: ValueSigns,
+  emptied: boolean
+): void {
+  const valued =
+    !signs.struck &&
+    open.props.some(
+      (record) => isValueRecord(record) && statusOf(ctx.doc, record.suggestion) !== 'rejected'
+    );
+  const filled = signs.accepted && !signs.own && storesValueRecord(control);
+  if (signs.rejected !== '' && recordStatesText(control, signs.rejected)) {
+    ctx.stale.add(control.id);
+  }
+
+  if (signs.reached || emptied || valued || filled) {
+    ctx.reached.push(control.id);
+  }
+}
+
 function closeBox(ctx: ComposeContext, done: Box, into: Box): void {
   const open = done.open;
+  mergeSigns(into.signs, done.signs);
   if (done.cover !== undefined) ctx.covered.delete(done.cover);
   if (!open) return;
 
@@ -291,10 +502,7 @@ function closeBox(ctx: ComposeContext, done: Box, into: Box): void {
     if (emptied) ctx.emptied.push(container.id);
     if (emptied && done.decided) ctx.decisionEmptied.add(container.id);
 
-    // A control with a value record keeps the record in step with what it shows, once no
-    // pending deletion is in it
-    const valued = !done.struck && open.props.some(isValueRecord);
-    if (done.reached || emptied || valued) ctx.reached.push(container.id);
+    noteValueRecord(ctx, open, container, done.signs, emptied);
   }
 
   if (done.cover !== undefined) place(ctx, into.children, container, open);
@@ -316,14 +524,24 @@ function textElement(
   return withId(withChildren(form, [{ id: ctx.mint(), kind: 'textValue', value: text }]), id);
 }
 
+/** A drawn format record as a run's key names it. */
+const recordKey = (record: OrderedFormatRecord): string => `${record.id}:${record.suggestion}`;
+
 function runKey(ctx: ComposeContext, item: OrderedItem): string {
+  const by = ctx.insertedBy(item) ?? '';
+  const del = ctx.struckBy(item) ?? '';
+
+  // A move's name parts runs only inside its revision (as `place` draws it): a decided move's
+  // words join their run, struck or not
+  const moved = by !== '' || (del !== '' && movedAwayBy(ctx.doc, item, del));
+  const move = moved ? (item.move ?? '') : '';
   return [
     item.run,
     item.face ? item.face.id : '',
-    item.fmts.map((f) => `${f.id}:${f.suggestion}`).join(','),
-    ctx.insertedBy(item) ?? '',
-    ctx.struckBy(item) ?? '',
-    item.move ?? '',
+    drawnFormats(ctx, item.fmts).map(recordKey).join(','),
+    by,
+    del,
+    move,
     item.instr ? 'instr' : '',
   ].join('|');
 }
@@ -333,10 +551,11 @@ function runNode(ctx: ComposeContext, item: OrderedItem, content: OoxmlNode[]): 
   const homed = ctx.homed(item);
   const rPr = ctx.fresh(faceAfter(ctx, item.fmts, item.face), homed);
   const id = ctx.runId(homed ? shell?.id : undefined);
-  return withId(
-    withChildren(shell ?? build(id, 'run', 'r', [], []), [...(rPr ? [rPr] : []), ...content]),
-    id
-  );
+  const run = withChildren(shell ?? build(id, 'run', 'r', [], []), [
+    ...(rPr ? [rPr] : []),
+    ...content,
+  ]);
+  return withId(run, id);
 }
 
 /** An object in the paragraph itself: an equation, a simple field with its runs. */
@@ -361,8 +580,8 @@ function drawBare(ctx: ComposeContext, item: OrderedItem, into: OoxmlNode[]): vo
 }
 
 /**
- * A whole complex field: its own runs as the file had them; a format reaches the result. The
- * markers between its pieces draw in their places.
+ * A whole complex field: its own runs as the file had them, an edit's format on the runs
+ * `formatRunsOf` names. The markers between its pieces draw in their places.
  */
 function drawField(
   ctx: ComposeContext,
@@ -378,16 +597,17 @@ function drawField(
         place(ctx, into, passenger.node, passenger);
     }
   };
-  let result = false;
+  const formatted = item.fmts.some((record) => record.kind === 'properties')
+    ? formatRunsOf(pieces)
+    : [];
   for (const [k, piece] of pieces.entries()) {
     ride((slot) => slot === k);
-    const separates = hasFieldChar(piece.node, 'separate');
-    const ends = hasFieldChar(piece.node, 'end');
     let node = piece.node;
-    if (node.kind === 'run') node = withId(node, ctx.runId(node.id));
-    place(ctx, into, fieldRun(ctx, item, piece, node, result && !ends), item);
-    if (separates) result = true;
-    if (ends) result = false;
+    if (node.kind === 'run') {
+      node = withId(node, ctx.runId(node.id));
+    }
+
+    place(ctx, into, fieldRun(ctx, item, piece, node, formatted[k] === true), item);
   }
 
   ride((slot) => slot >= pieces.length);
@@ -396,14 +616,14 @@ function drawField(
 /**
  * A field's run as the field's state draws it: struck text as deleted text, and formats. A
  * file's format record reaches the runs that had it, each with its own face; an edit's format
- * reaches the result runs only.
+ * reaches the run when it is `formatted`.
  */
 function fieldRun(
   ctx: ComposeContext,
   item: OrderedItem,
   piece: OrderedFieldPiece,
   run: OoxmlNode,
-  result: boolean
+  formatted: boolean
 ): OoxmlNode {
   if (run.kind !== 'run') return run;
   const faces = piece.recordFaces;
@@ -411,7 +631,10 @@ function fieldRun(
   const fmts: OrderedFormatRecord[] = [];
   for (const record of item.fmts) {
     if (record.kind === 'properties') {
-      if (result) fmts.push(record);
+      if (formatted) {
+        fmts.push(record);
+      }
+
       continue;
     }
 
@@ -468,7 +691,7 @@ function place(ctx: ComposeContext, into: OoxmlNode[], node: OoxmlNode, item: Or
   const del = ctx.struckBy(item);
   let wrapped = node;
   let key = '';
-  let outer: { readonly key: string; readonly suggestion: string } | null = null;
+  let outer: string | null = null;
   if (del) {
     // Moved-from text is a pending move's source; a deletion of moved-to text, or of a decided
     // move's words, is a plain deletion
@@ -479,9 +702,9 @@ function place(ctx: ComposeContext, into: OoxmlNode[], node: OoxmlNode, item: Or
       : REVISION_ROLE.deleteIn(ctx.paragraphKey);
     const id = ctx.revisionId(del, role);
     wrapped = wrapper(ctx, kind, del, role, [wrapped]);
-    key = `${kind}:${id}`;
-    outer = { key, suggestion: del };
-    ctx.wrappers.set(wrapped, { key, outer: key, suggestion: del, move: moved ? item.move : null });
+    key = `${kind}:${id}:${del}`;
+    outer = key;
+    ctx.wrappers.set(wrapped, { key, outer: key });
   }
 
   if (by) {
@@ -489,8 +712,8 @@ function place(ctx: ComposeContext, into: OoxmlNode[], node: OoxmlNode, item: Or
     const role = insertionRole(ctx, item);
     const id = ctx.revisionId(by, role);
     wrapped = wrapper(ctx, kind, by, role, [wrapped]);
-    key = `${kind}:${id}|${key}`;
-    outer = { key: `${kind}:${id}`, suggestion: by };
+    key = `${kind}:${id}:${by}|${key}`;
+    outer = `${kind}:${id}:${by}`;
   }
 
   if (outer === null || wrapped.kind === 'textValue') {
@@ -498,9 +721,9 @@ function place(ctx: ComposeContext, into: OoxmlNode[], node: OoxmlNode, item: Or
     return;
   }
 
-  const info = { key, outer: outer.key, suggestion: outer.suggestion, move: item.move };
+  const info = { key, outer };
   const last = into[into.length - 1];
-  if (last && last.kind !== 'textValue' && ctx.wrappers.get(last)?.outer === outer.key) {
+  if (last && last.kind !== 'textValue' && ctx.wrappers.get(last)?.outer === outer) {
     const joined = joinWrappers(ctx, last, wrapped);
     ctx.wrappers.set(joined, info);
     into[into.length - 1] = joined;
@@ -562,57 +785,11 @@ function wrapper(
   return build(ctx.mint(), WRAPPER_KINDS[kind], kind, ctx.revisionMark(suggestion, role), children);
 }
 
-/** A move wrapper's half, as its range markers name it (`w:moveFromRangeStart`, ...). */
-const MOVE_HALVES: ReadonlyMap<string, 'From' | 'To'> = new Map([
-  ['moveFrom', 'From'],
-  ['moveTo', 'To'],
-]);
-
-/** A move's wrappers between its range markers, as Word writes a move. */
-function withMoveRanges(ctx: ComposeContext, children: OoxmlNode[]): OoxmlNode[] {
-  if (!children.some((c) => c.kind !== 'textValue' && ctx.wrappers.get(c)?.move)) return children;
-  const out: OoxmlNode[] = [];
-  for (let i = 0; i < children.length; ) {
-    const child = children[i];
-    if (child === undefined) break;
-    const info = child.kind === 'textValue' ? undefined : ctx.wrappers.get(child);
-    const half = child.kind === 'textValue' ? undefined : MOVE_HALVES.get(child.localName);
-    if (!info?.move || half === undefined || ctx.doc.movesWithRanges.has(info.move)) {
-      out.push(child);
-      i += 1;
-      continue;
-    }
-
-    let j = i;
-    while (j < children.length) {
-      const next = children[j];
-      if (!next || next.kind === 'textValue' || ctx.wrappers.get(next)?.key !== info.key) break;
-      j += 1;
-    }
-
-    const role = half === 'From' ? REVISION_ROLE.moveFromRange : REVISION_ROLE.moveToRange;
-    const range = ctx.revisionMark(info.suggestion, role);
-    const [idAttribute, ...rest] = range;
-    if (idAttribute === undefined) break;
-    const named = [idAttribute, wmlAttribute('name', info.move), ...rest];
-    out.push(build(ctx.mint(), `move${half}RangeStart`, `move${half}RangeStart`, named, []));
-    for (let k = i; k < j; k += 1) {
-      const moved = children[k];
-      if (moved !== undefined) out.push(moved);
-    }
-
-    out.push(build(ctx.mint(), `move${half}RangeEnd`, `move${half}RangeEnd`, [idAttribute], []));
-    i = j;
-  }
-
-  return out;
-}
-
-function inlineContainer(ctx: ComposeContext, open: OrderedItem, drawn: OoxmlNode[]): OoxmlElement {
-  // A move's half inside a link, a control or another inline container has its range markers
-  // there (each holds paragraph content, `EG_PContent`, which range markup is part of), or a
-  // reopened file cannot pair it with the other half
-  const children = withMoveRanges(ctx, drawn);
+function inlineContainer(
+  ctx: ComposeContext,
+  open: OrderedItem,
+  children: OoxmlNode[]
+): OoxmlElement {
   const shell = open.node;
   if (!shell || shell.kind === 'textValue')
     return build(ctx.mint(), 'generic', 'customXml', [], children);
@@ -620,7 +797,10 @@ function inlineContainer(ctx: ComposeContext, open: OrderedItem, drawn: OoxmlNod
   const original = ctx.doc.originals.get(shell.id);
   let props = containerPropertiesAfter(ctx, open, shell.children);
   if (ctx.unprompted.has(open.space)) {
-    props = hidePrompt(ctx, props, original, { inline: true });
+    props = hidePrompt(ctx, props, original, {
+      inline: true,
+      retain: !ctx.ownFilled.has(open.space),
+    });
   } else if (ctx.filledPrompts.has(open.space)) {
     props = hidePrompt(ctx, props, original, { hide: false, inline: true });
   }

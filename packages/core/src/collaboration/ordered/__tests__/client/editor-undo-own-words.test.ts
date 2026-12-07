@@ -280,3 +280,24 @@ describe('undo of an edit inside your own new words, as the editor alone', () =>
     undo,
   ]);
 });
+
+describe('undo of a paragraph format on your own new paragraph, as the editor alone', () => {
+  const enter: Step = (person) => {
+    caretAt(person, 0, 3);
+    surface(person).splitParagraph();
+  };
+  const center: Step = (person) => {
+    caretAt(person, 1, 0);
+    surface(person).setParagraphProperty('jc', { val: 'center' });
+  };
+  eachPerson('type, Enter, centre the new paragraph, then undo and redo', [
+    type,
+    enter,
+    center,
+    undo,
+    redo,
+    undo,
+    undo,
+    undo,
+  ]);
+});

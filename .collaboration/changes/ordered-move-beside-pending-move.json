@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A party's move whose range reached another person's pending move range marker (a marker with no content, at the start or end of the other move's source or destination) was refused as nested, because the room read the marker as the other person's inserted content.",
+  "after": "Such a move passes. The move strikes only the words it moves, so it writes nothing in the other move, and every card still decides both ways in either order.",
+  "reason": "Change messages, the change log and its kinds, checkpoints and the Yjs document format keep their meaning. Only the policy verdict of such a move changes: a log that an earlier build judged replays with the same changes accepted, since the earlier build refused these moves before they entered the log.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/move-beside-pending-move.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-move-beside-pending-move.test.ts"
+  ],
+  "changeset": "ordered-move-beside-pending-move",
+  "migration": null
+}

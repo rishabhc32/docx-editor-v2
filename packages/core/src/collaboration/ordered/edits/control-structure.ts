@@ -15,7 +15,7 @@ import { createOrderedItem, isHidden, itemAt, suggestionOrNull } from '../model/
 import { insertItems, relabel, splitItem } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import { isUnit, type OrderedItem } from '../model/types.ts';
-import { childNamed, isControlContent, withAttributes, withChildren } from '../ooxml-nodes.ts';
+import { childNamed, isControlContent, withChildren } from '../ooxml-nodes.ts';
 import { closeOf, itemsInside, staysInside } from '../placement.ts';
 import {
   addedControl,
@@ -28,7 +28,7 @@ import {
   type ControlLabels,
 } from './control-shell.ts';
 import { holdWithin, strikeItems, suggestionFor, withNewIds, type Ctx } from './context.ts';
-import { isParagraphIdentity } from './para-ids.ts';
+import { withoutParagraphIds } from './para-ids.ts';
 import { shellId, templateItems, viewNode } from './templates.ts';
 import { deleteText } from './text.ts';
 
@@ -343,24 +343,27 @@ export function removeControl(ctx: Ctx, open: OrderedItem): string {
  */
 export function deleteControl(ctx: Ctx, open: OrderedItem): string {
   directOnly(ctx, 'removing a control with its content');
+  const suggestion = suggestionFor(ctx);
+  strikeControl(ctx, open, suggestion.id);
+  return suggestion.id;
+}
+
+/**
+ * Strike a control with its content by `suggestion`, as the engine removes it: its own op on the
+ * view refuses a lock that keeps the control, or a control in it.
+ */
+export function strikeControl(ctx: Ctx, open: OrderedItem, suggestion: string): void {
   shownControl(ctx, open);
   engineOnView(ctx, { op: 'removeContentControl', controlId: shellId(open), keepContent: false });
-  const suggestion = suggestionFor(ctx);
 
   // A block control goes as a struck row does: its content through `within`
   if (open.token === 'sdtBlock') {
-    strikeBlock(ctx, open, suggestion.id);
-    return suggestion.id;
+    strikeBlock(ctx, open, suggestion);
+    return;
   }
 
   const close = closeOf(ctx.story, open, ctx.doc);
-  strikeItems(
-    ctx,
-    ctx.story,
-    [open, ...itemsInside(ctx.story, open, ctx.doc), close],
-    suggestion.id
-  );
-  return suggestion.id;
+  strikeItems(ctx, ctx.story, [open, ...itemsInside(ctx.story, open, ctx.doc), close], suggestion);
 }
 
 /**
@@ -396,16 +399,6 @@ export function setControlProperties(
   const record = sdtPrRecord(ctx, suggestion.id, after, merge);
   relabel(ctx.doc, ctx.story, open, { props: [...open.props, record] });
   return suggestion.id;
-}
-
-/** A copy of a node without `w14:paraId` and `w14:textId`: the change's minter gives new ones. */
-function withoutParagraphIds(node: OoxmlElement, depth = 0): OoxmlElement {
-  if (depth > 64) return node;
-  const children = node.children.map((child) =>
-    child.kind === 'textValue' ? child : withoutParagraphIds(child, depth + 1)
-  );
-  const attributes = node.attributes.filter((a) => !isParagraphIdentity(a));
-  return withAttributes(withChildren(node, children), attributes);
 }
 
 /**

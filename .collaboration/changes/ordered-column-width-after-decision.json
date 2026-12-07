@@ -1,0 +1,12 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A decision that removed a column wrote the new widths of the cells beside it as records that did not note the cells the table showed. When a pending new column after such a cell was rejected later, the room read that the cell's width did not hold the new cell, kept the width, and lost the new column's width (the editor alone gives it to the cell before).",
+  "after": "Each record a decision writes into its table notes the cells the table shows after it, as the grid record and an edit's table records already do, so a later reject of a new column gives its width to the cell before it, as in the editor alone.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy applies the change log with the same code version, so the copies agree. Checkpoints keep their format: the records use the existing tableCells field. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-columns-side-by-side.test.ts"
+  ],
+  "changeset": "ordered-column-width-after-decision",
+  "migration": null
+}

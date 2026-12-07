@@ -1,0 +1,13 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A control value, and words typed over a control's prompt, went at the very end of the control's content, after the range ends and comment references there. The editor alone writes a value before them, so the room and the editor alone saved different files, and a comment over the control's content did not cover the new words in the room.",
+  "after": "The new words go before the range ends and comment references that end the control's content (past the prompt units they replace), in inline and block controls, as the editor alone writes them.",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format does not change. Every copy applies the change log with the same code version, so the copies agree. A checkpoint holds the items in their order, so a room opened from an earlier checkpoint keeps the order its earlier changes made. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/prompt-comment-markers.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-controls-prompt-others.test.ts"
+  ],
+  "changeset": "ordered-value-before-range-ends",
+  "migration": null
+}

@@ -1,6 +1,6 @@
 // The suggestions another took records from, in the review queue's terms (design D5, policy 2).
 
-import type { OoxmlNode } from '../../../store/package/ooxml-tree.ts';
+import type { OoxmlElement, OoxmlNode } from '../../../store/package/ooxml-tree.ts';
 import {
   changedFormatting,
   FORMATTING_PROPERTIES,
@@ -8,7 +8,8 @@ import {
 } from '../../../store/store/review-formatting.ts';
 import type { ReviewRevisionItem } from '../../../store/store/review-items.ts';
 import { build } from '../../../store/store/tree-op-tracked.ts';
-import { takenProperties } from '../model/checkpoint-takeovers.ts';
+import { isOrderedItemHidden } from '../card-of.ts';
+import { isPending } from '../model/document.ts';
 import type { OrderedPerson } from '../model/person.ts';
 import type { OrderedDocument, OrderedFormatRecord, OrderedItem } from '../model/types.ts';
 import { childWhere, isParagraphProperties } from '../ooxml-nodes.ts';
@@ -84,14 +85,22 @@ interface TakenChanges {
 function takenChanges(doc: OrderedDocument, suggestion: string): Map<string, TakenChanges> {
   const found = new Map<string, TakenChanges>();
 
-  // Cheap first: the items with a record `suggestion` took, before any drawing
+  // Cheap first: the items with a record `suggestion` took from one still pending, before any
+  // drawing. A record taken from a decided one takes over nothing, and one on an item that shows
+  // nowhere (a direct deletion took it, or content took the place of its prompt) holds no change
+  // record in the story, as cards read units (`isOrderedItemHidden`)
   const holders = new Map<OrderedItem, ReadonlySet<string>>();
   const trees = new Set<object>();
   for (const item of doc.labelled.get(suggestion) ?? []) {
+    if (isOrderedItemHidden(doc, item)) {
+      continue;
+    }
+
     const taken = new Set(
-      [...item.fmts, ...item.props].flatMap((r) =>
-        r.suggestion === suggestion && r.replaced !== undefined ? [r.replaced] : []
-      )
+      [...item.fmts, ...item.props].flatMap((r) => {
+        const replaced = r.replaced ?? null;
+        return r.suggestion === suggestion && isPending(doc, replaced) ? [replaced] : [];
+      })
     );
     if (taken.size > 0 && item.leaf !== undefined) {
       holders.set(item, taken);
@@ -201,6 +210,13 @@ function drawnTakeovers(ctx: ComposeContext, item: OrderedItem): Iterable<HeldTa
 
   return ctx.takeovers.values();
 }
+
+/**
+ * A record's properties as an element of their own: `properties` under the element the change
+ * record names (`w:rPr` for `w:rPrChange`). It is never placed in a part.
+ */
+const takenProperties = (record: string, properties: readonly OoxmlNode[]): OoxmlElement =>
+  build('taken-properties', 'generic', record.slice(0, -'Change'.length), [], properties);
 
 /** What properties a record gave over the ones before it, as the review queue names them. */
 function formattingChanges(

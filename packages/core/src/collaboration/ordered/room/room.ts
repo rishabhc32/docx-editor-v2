@@ -6,6 +6,7 @@
 import type { ContentLockPolicy } from '../../../store/package/ooxml-edit.ts';
 import { contentLockPolicyOf } from '../../../store/store/content-lock-policy.ts';
 import {
+  mintedChange,
   ORDERED_NAMESPACE_PATTERN,
   orderedIdMinter,
   parseOrderedChangeId,
@@ -67,13 +68,13 @@ export type OrderedApplyChange = (
 
 /** How the room is set up. @public */
 export interface OrderedRoomOptions {
-  /** The document as loaded from the room's Word file. The room owns it from now on. */
+  /** The document as loaded from the room's file. The room owns it from now on. */
   readonly document: OrderedDocument;
   readonly applyChange: OrderedApplyChange;
   readonly policy: OrderedRoomPolicy;
   /** The clock: milliseconds since 1970. Written as `w:date` to the second. */
   readonly now: () => number;
-  /** The changes after the Word file, in order, to rebuild the room after a restart. */
+  /** The changes after the room's file, in order, to rebuild the room after a restart. */
   readonly log?: readonly OrderedStampedChange[];
   /**
    * The media the room's storage holds, by SHA-256. A change that names media the room does
@@ -107,7 +108,9 @@ export interface OrderedAck {
  * - `stamp`: the sender's namespace belongs to another person (another person ID).
  * - `missing-blob`: the change names media the room's storage does not hold (design D14).
  * - The target codes (`OrderedTargetErrorCode`): an address, a story or a suggestion is not in
- *   the document, an address names the wrong kind of unit, or a range runs backwards.
+ *   the document, an address names the wrong kind of unit, or a range runs backwards. Also
+ *   `other-file` for a change whose counter is at or under the one the room's file holds for its
+ *   namespace: it was made before the room's last close (design D14).
  * - The policy codes (`OrderedPolicyCode`).
  * - `apply-refused`: the model refused the change; `reason` names why (`OrderedRefusalReason`).
  * - `apply-failed`: applying the change threw something else; it was taken back.
@@ -151,7 +154,8 @@ export interface OrderedSubmitResult {
  * - `log-gap`: an order number is missing or out of order.
  * - `log-repeated-id`: one change id twice.
  * - `log-stamp`: one namespace under two person IDs.
- * - `log-apply`: an entry does not apply to the document.
+ * - `log-apply`: an entry does not apply to the document, or it was made before the room's file
+ *   (`other-file`).
  *
  * @public
  */
@@ -213,8 +217,16 @@ export class OrderedRoom {
   readonly #log: OrderedStampedChange[] = [];
   /** Change id to order number: answers a repeated id. Rebuilt from the log. */
   readonly #ids = new Map<string, number>();
-  /** Namespace to the ID of the person who owns it. Rebuilt from the log. */
+  /**
+   * Namespace to the ID of the person who owns it: from the document (a checkpoint names the
+   * person of each namespace that typed), then rebuilt from the log.
+   */
   readonly #namespaces = new Map<string, string>();
+  /**
+   * The highest counter of each namespace the room's file holds (`lastCounters` as it opened): a
+   * change at or under it was made before the file.
+   */
+  readonly #fileCounters: ReadonlyMap<string, number>;
 
   constructor(options: OrderedRoomOptions) {
     this.#doc = options.document;
@@ -225,6 +237,11 @@ export class OrderedRoom {
     this.#blobs = options.blobs;
     this.#contentLockPolicy = contentLockPolicyOf(options.contentLockPolicy);
     if (this.#doc.undo !== null) throw new Error('The document has an open undo record.');
+    for (const [namespace, person] of this.#doc.namespaces) {
+      this.#namespaces.set(namespace, person.id);
+    }
+
+    this.#fileCounters = new Map(this.#doc.lastCounters);
     for (const [k, entry] of (options.log ?? []).entries()) this.#replay(entry, k);
   }
 
@@ -243,7 +260,10 @@ export class OrderedRoom {
     return this.#ids.get(id);
   }
 
-  /** The ID of the person who owns a namespace, if any change from it was applied. */
+  /**
+   * The ID of the person who owns a namespace, if any change from it was applied or the document
+   * names its person.
+   */
   namespaceOwner(namespace: string): string | undefined {
     return this.#namespaces.get(namespace);
   }
@@ -337,6 +357,11 @@ export class OrderedRoom {
   }
 
   #take(actor: OrderedActor, change: OrderedChange, at: string): Outcome {
+    const late = this.#beforeFile(change);
+    if (late !== null) {
+      return { ok: false, refusal: late };
+    }
+
     const targets = orderedChangeTargets(this.#doc, change);
     if (!targets.ok)
       return {
@@ -427,6 +452,23 @@ export class OrderedRoom {
     }
   }
 
+  /**
+   * The refusal of a change made before the room's file, or of one that undoes a change made
+   * before it (design D14), or null. An editor that opens the file has no undo of such an edit.
+   */
+  #beforeFile(change: OrderedChange): OrderedRoomRefusal | null {
+    for (const made of [change.id, ...undoneBy(change)]) {
+      const parsed = parseOrderedChangeId(made);
+      const saved = parsed === null ? undefined : this.#fileCounters.get(parsed.namespace);
+      if (parsed !== null && saved !== undefined && parsed.counter <= saved) {
+        const detail = `the room's file holds ${parsed.namespace}:${saved}`;
+        return { id: change.id, code: 'other-file', detail };
+      }
+    }
+
+    return null;
+  }
+
   #record(change: OrderedStampedChange, namespace: string): void {
     this.#log.push(change);
     this.#ids.set(change.id, change.n);
@@ -458,7 +500,7 @@ export class OrderedRoom {
       throw new OrderedRoomOpenError('log-stamp', change.n, namespace);
     }
 
-    const refusal = this.#applyOne(change);
+    const refusal = this.#beforeFile(change) ?? this.#applyOne(change);
     if (refusal !== null) {
       throw new OrderedRoomOpenError(
         'log-apply',
@@ -469,6 +511,19 @@ export class OrderedRoom {
 
     this.#record(change, namespace);
   }
+}
+
+/** The earlier changes a change undoes: a revert's direct edits, a take-back's own edits. */
+function undoneBy(change: OrderedChange): readonly string[] {
+  if (change.kind === 'revert') {
+    return change.suggestions.flatMap((id) => mintedChange(id, 'S') ?? []);
+  }
+
+  if (change.kind === 'retract') {
+    return change.undo ?? [];
+  }
+
+  return [];
 }
 
 /** The media a change names, by SHA-256: a group's kind says so in its spec. */

@@ -2,10 +2,13 @@
 
 import type { OrderedViewChar, OrderedViewParagraph } from '../compose/context.ts';
 import { currentObjectNode } from '../compose/text-boxes.ts';
-import { isolateUnits, relabel } from '../model/mutations.ts';
+import { isPending, suggestionsOf } from '../model/document.ts';
+import { insertItems, isolateUnits, relabel } from '../model/mutations.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
+import { textBoxesShow } from '../model/text-boxes.ts';
 import { currentFace, suggestionFor, withNewIds, type Ctx } from './context.ts';
-import { refuseLocked } from '../placement.ts';
+import { moveRangeItems } from './marker.ts';
+import { refuseLocked } from '../locked-content.ts';
 import { groupBySpace, insertText, type Piece } from './text.ts';
 
 /** Refuse words a move or a copy cannot carry: a prompt, a field, or an object outside a run. */
@@ -17,6 +20,24 @@ function refuseUncopyable(chars: readonly OrderedViewChar[]): void {
   if (chars.some((c) => c.item.kind === 'atom' && (!c.item.node || c.item.pieces || c.item.bare))) {
     throw new OrderedRefusal('move-of-container', 'a field or an object outside a run');
   }
+}
+
+/**
+ * Whether a suggestion holds a word, so a move cannot carry it: one inserted or struck it, a
+ * pending format record is on it, or a pending suggestion shows in its text box. The copy takes
+ * the word's face as it shows, with no record, so the format would stay on the copy past its
+ * reject; and a new object's text box reads each revision in it as the move's, so another
+ * person's change would go into the move under the mover's name.
+ */
+function heldBySuggestion(ctx: Ctx, c: OrderedViewChar): boolean {
+  return (
+    c.item.by !== null ||
+    c.deleted ||
+    c.item.fmts.some((record) => isPending(ctx.doc, record.suggestion)) ||
+    textBoxesShow(ctx.doc, c.item, (item) =>
+      [...suggestionsOf(item)].some((id) => isPending(ctx.doc, id))
+    )
+  );
 }
 
 /**
@@ -76,8 +97,10 @@ export function moveText(
   refuseLocked(ctx, to, offset, offset);
   const chars = from.chars.slice(start, end);
   if (chars.length === 0) throw new OrderedRefusal('empty-range', 'a move of nothing');
-  if (chars.some((c) => c.item.by !== null || c.deleted))
+  if (chars.some((c) => heldBySuggestion(ctx, c))) {
     throw new OrderedRefusal('move-of-suggestion', 'words another suggestion holds');
+  }
+
   refuseUncopyable(chars);
   if (to.id === from.id && offset > start && offset < end)
     throw new OrderedRefusal('move-into-itself');
@@ -91,9 +114,22 @@ export function moveText(
     move: name,
     outsideOf: '',
   });
-  for (const group of groupBySpace(chars))
-    for (const item of isolateUnits(ctx.doc, ctx.story, group.space, group.start, group.end))
-      relabel(ctx.doc, ctx.story, item, { dels: [...item.dels, suggestion.id], move: name });
+  const struck = groupBySpace(chars).flatMap((group) =>
+    isolateUnits(ctx.doc, ctx.story, group.space, group.start, group.end)
+  );
+  for (const item of struck) {
+    relabel(ctx.doc, ctx.story, item, { dels: [...item.dels, suggestion.id], move: name });
+  }
+
+  // The struck source between its range markers, as the copy is
+  const first = struck[0];
+  const last = struck[struck.length - 1];
+  if (first && last) {
+    const [start, end] = moveRangeItems(ctx, from, 'From', name, suggestion.id);
+    insertItems(ctx.doc, ctx.story, ctx.story.tree.prev(first), [start]);
+    insertItems(ctx.doc, ctx.story, last, [end]);
+  }
+
   return suggestion.id;
 }
 

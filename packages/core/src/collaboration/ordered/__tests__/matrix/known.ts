@@ -32,21 +32,6 @@ export interface KnownDifference {
 }
 
 const PROMPTS = ['placeholder', 'dropprompt', 'dateprompt', 'richprompt'];
-const FIELDS = [
-  'pagefield',
-  'ref',
-  'numpages',
-  'datefield',
-  'hyperfield',
-  'noteref',
-  'seq',
-  'merge',
-  'autonum',
-  'styleref',
-  'citation',
-  'formtext',
-  'formcheck',
-];
 const ONE_COLUMN = [
   'cantsplit',
   'floattable',
@@ -64,6 +49,17 @@ const ONE_COLUMN = [
 const inside = (containers: readonly string[], items: readonly string[]) => (kind: string) =>
   containers.some((c) => items.some((i) => kind === `${i} in ${c}`));
 const all = () => true;
+
+// A group control's own content takes no edit, and a control nested in it does (Word). These are
+// the nested kinds that are controls of their own; typing at the leading edge enters the ones
+// that take text.
+const NESTED_CONTROLS = ['checkbox', 'piccontrol', 'plain', 'rich', 'dropdown', 'dropprompt'];
+const TYPED_INTO = ['plain', 'rich', 'dropdown', 'dropprompt'];
+const inGroup =
+  (items: (item: string) => boolean) =>
+  (kind: string): boolean =>
+    kind.endsWith(' in group') && items(kind.slice(0, -' in group'.length));
+const GROUP_OWN = "Both refuse an edit of a group control's own content, as Word does (`locked`)";
 
 export const KNOWN: readonly KnownDifference[] = [
   // ---- the engine ----
@@ -86,7 +82,6 @@ export const KNOWN: readonly KnownDifference[] = [
       'eastasia',
       'effects',
       'face',
-      'fmt',
       'font',
       'glow',
       'hidden',
@@ -186,7 +181,7 @@ export const KNOWN: readonly KnownDifference[] = [
     owner: 'engine',
     codes: 'E',
     sets: ['nested'],
-    kinds: inside(['plain', 'rich', 'group', 'gallery'], ['simple']),
+    kinds: inside(['plain', 'rich', 'gallery'], ['simple']),
     edits: ['type before it', 'type after it', 'Ana types in it, Ben deletes the container'],
   },
   {
@@ -195,7 +190,7 @@ export const KNOWN: readonly KnownDifference[] = [
     owner: 'engine',
     codes: 'VD',
     sets: ['nested'],
-    kinds: inside(['plain', 'rich', 'group', 'gallery'], ['simple']),
+    kinds: inside(['plain', 'rich', 'gallery'], ['simple']),
     edits: ['delete it', 'delete the container', 'delete across its start'],
   },
   {
@@ -299,43 +294,12 @@ export const KNOWN: readonly KnownDifference[] = [
     edits: ['delete from the paragraph before'],
   },
   {
-    cause:
-      "The engine formats a check box form field's separator run (its result is empty); a format reaches a field's result only (rule 9)",
-    owner: 'engine',
-    codes: 'VD',
-    sets: ['single', 'pairs'],
-    kinds: ['formcheck'],
-    edits: ['bold across', 'italic it', 'Ana bolds, Ben italics it', 'Ana bolds, Olive italics it'],
-  },
-  {
     cause: 'The engine: a decision in a table with cells merged down rows rewrites the table grid',
     owner: 'engine',
     codes: 'DW',
     sets: ['structures'],
     kinds: ['vmerge', 'mergeboth'],
     edits: ['delete row', 'Ana types in the row, Ben deletes the row'],
-  },
-  {
-    cause: 'The engine: a decision in a table with cells merged down rows rewrites the table grid',
-    owner: 'engine',
-    codes: 'DW',
-    sets: ['structures'],
-    kinds: ['mergeboth'],
-    edits: [
-      'insert row above',
-      'insert row below',
-      'row height',
-      'table centered',
-      'table style',
-      'delete column',
-      'column widths',
-      'cell fill',
-      'cell vertical alignment',
-      'cell borders',
-      'Ana fills the cell, Ben types inside',
-      'Ana fills the cell, Ben gives it the same fill',
-      'Ana sets the row height, then fills the cell',
-    ],
   },
   // ---- the oracle ----
   {
@@ -357,6 +321,70 @@ export const KNOWN: readonly KnownDifference[] = [
     edits: ['Ana inserts a column, Ben inserts one too'],
   },
   // ---- Word's form, and the model's limits ----
+  {
+    cause: GROUP_OWN,
+    owner: 'both',
+    codes: 'R',
+    sets: ['single'],
+    kinds: ['group'],
+    edits: [
+      'type inside',
+      'Enter inside',
+      'delete it',
+      'move it',
+      'delete across',
+      'replace across',
+      'delete from the paragraph before',
+      'delete into the paragraph after',
+      'bold across',
+      'italic it',
+    ],
+  },
+  {
+    cause: GROUP_OWN,
+    owner: 'both',
+    codes: 'R',
+    sets: ['pairs'],
+    kinds: ['group'],
+    edits: (edit) => edit !== 'Ana types after, Olive deletes across',
+  },
+  {
+    cause: `${GROUP_OWN}: every edit around a kind that is the group's own content`,
+    owner: 'both',
+    codes: 'R',
+    sets: ['nested'],
+    kinds: inGroup((item) => !NESTED_CONTROLS.includes(item)),
+    edits: all,
+  },
+  {
+    cause: `${GROUP_OWN}: at the edges of a control nested in it (deleting the control whole goes)`,
+    owner: 'both',
+    codes: 'R',
+    sets: ['nested'],
+    kinds: inGroup((item) => NESTED_CONTROLS.includes(item)),
+    edits: [
+      'Enter before it',
+      'delete across its start',
+      'delete the container',
+      'Ana types in it, Ben deletes the container',
+    ],
+  },
+  {
+    cause: `${GROUP_OWN}: typing after a nested control (a prompt takes it instead)`,
+    owner: 'both',
+    codes: 'R',
+    sets: ['nested'],
+    kinds: inGroup((item) => NESTED_CONTROLS.includes(item) && item !== 'dropprompt'),
+    edits: ['type after it'],
+  },
+  {
+    cause: `${GROUP_OWN}: typing before a nested control that typing never enters`,
+    owner: 'both',
+    codes: 'R',
+    sets: ['nested'],
+    kinds: inGroup((item) => NESTED_CONTROLS.includes(item) && !TYPED_INTO.includes(item)),
+    edits: ['type before it'],
+  },
   {
     cause:
       "Both refuse another person's change of a cell's or a table's properties over a pending one: Word keeps one change record for each (`unsupported-revision`)",
@@ -412,7 +440,8 @@ export const KNOWN: readonly KnownDifference[] = [
     edits: ['tab before', 'line break after', 'page break before'],
   },
   {
-    cause: 'The model refuses a move of text another suggestion holds, or of a prompt, by name',
+    cause:
+      'The model refuses a move of text another suggestion holds (inserted, struck, or under a pending format record), or of a prompt, by name',
     owner: 'model',
     codes: 'S',
     sets: ['single'],
@@ -421,20 +450,12 @@ export const KNOWN: readonly KnownDifference[] = [
       'dateprompt',
       'del',
       'dropprompt',
+      'fmt',
       'ins',
       'placeholder',
       'richprompt',
       'rowins',
     ],
-    edits: ['move it'],
-  },
-  {
-    cause:
-      'The model refuses a move of words out of a control bound to custom XML, by name; the engine cuts them',
-    owner: 'model',
-    codes: 'S',
-    sets: ['single'],
-    kinds: ['bound'],
     edits: ['move it'],
   },
   {
@@ -492,6 +513,7 @@ export const KNOWN: readonly KnownDifference[] = [
       'type inside',
       'Enter inside',
       'delete it',
+      'move it',
       'delete across',
       'replace across',
       'bold across',

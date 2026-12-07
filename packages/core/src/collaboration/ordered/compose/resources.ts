@@ -2,6 +2,7 @@
 // suggestion is pending or accepted and something written uses them. Every copy writes the same
 // package: names come from change ids, and elements are built from typed values.
 
+import { glossaryPartOf } from '../../../store/package/building-blocks.ts';
 import { withPart, type OoxmlPackage } from '../../../store/package/ooxml-package.ts';
 import { isRelationshipReference } from '../../../store/package/canonical-media-references.ts';
 import { ensureNumberingLevel } from '../../../store/package/numbering-part.ts';
@@ -23,12 +24,7 @@ import {
   withRelationshipsPartFor,
 } from '../../../store/package/package-edit.ts';
 import { resolveRelationship } from '../../../store/package/relationships.ts';
-import { applyHeaderFooterLifecycleOp } from '../../../store/package/hf-lifecycle.ts';
-import { withDocumentProperties } from '../../../store/package/document-property-writes.ts';
-import {
-  writeDocumentNoteProperties,
-  writeNoteSeparatorReferences,
-} from '../../../store/package/note-lifecycle-props.ts';
+import { writeNoteSeparatorReferences } from '../../../store/package/note-lifecycle-props.ts';
 import {
   mergedPropertyChildren,
   PARAGRAPH_VOCABULARY,
@@ -36,14 +32,11 @@ import {
 } from '../../../store/store/tree-op-properties.ts';
 import { build } from '../../../store/store/tree-op-tracked.ts';
 import { withRequiredNamespaceBindings } from '../../../store/store/tree-op-fragment.ts';
-import {
-  FRAGMENT_OBJECT_RELATIONSHIP_TYPES,
-  FRAGMENT_PART_CONTENT_TYPES,
-  FRAGMENT_PART_RELATIONSHIP_TYPES,
-} from '../change/fragment-names-objects.ts';
+import { FRAGMENT_PART_CONTENT_TYPES } from '../change/fragment-names-objects.ts';
 import { customNodeBindingTarget } from '../../../store/package/custom-node-payloads.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import {
+  orderedRelationshipKey,
   orderedResourceShows,
   type OrderedListBullet,
   type OrderedListResource,
@@ -64,23 +57,16 @@ import {
   wmlAttribute,
 } from '../ooxml-nodes.ts';
 import { customXmlBindingKey, hasCustomXml, withCustomXml } from './custom-xml.ts';
+import {
+  OFFICE_RELATIONSHIPS,
+  RELATIONSHIP_TYPES,
+  targetFrom,
+  targetOf,
+} from './relationship-targets.ts';
+import { withSettings } from './settings.ts';
 
-export const OFFICE_RELATIONSHIPS =
-  'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const PACKAGE_RELATIONSHIPS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const WML_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml';
-
-const RELATIONSHIP_TYPES: Readonly<Record<OrderedRelationshipResource['type'], string>> = {
-  image: `${OFFICE_RELATIONSHIPS}/image`,
-  hyperlink: `${OFFICE_RELATIONSHIPS}/hyperlink`,
-  header: `${OFFICE_RELATIONSHIPS}/header`,
-  footer: `${OFFICE_RELATIONSHIPS}/footer`,
-  footnotes: `${OFFICE_RELATIONSHIPS}/footnotes`,
-  endnotes: `${OFFICE_RELATIONSHIPS}/endnotes`,
-  oleObject: FRAGMENT_OBJECT_RELATIONSHIP_TYPES.oleObject,
-  ink: FRAGMENT_OBJECT_RELATIONSHIP_TYPES.ink,
-  ...FRAGMENT_PART_RELATIONSHIP_TYPES,
-};
 
 const STORY_TYPES = {
   header: `${WML_TYPE}.header+xml`,
@@ -207,12 +193,6 @@ function compareKeys(a: OrderedResource, b: OrderedResource): number {
   return 0;
 }
 
-/** A relationship target from its owner: relative within the owner's folder, else absolute. */
-export function targetFrom(owner: string, part: string): string {
-  const folder = owner.slice(0, owner.lastIndexOf('/') + 1);
-  return part.startsWith(folder) ? part.slice(folder.length) : part;
-}
-
 /** What a package writes of the resources: the keys that show and are used. */
 interface Written {
   readonly keys: Set<string>;
@@ -314,6 +294,12 @@ function reach(
   // A chart's or a diagram's part names relationships of its own, read as a story's are. A
   // diagram's drawing is the story's, named by its data part's `relId`
   const { objects, drawings } = objectPartsOf(shown.values());
+
+  // A prompt the glossary keeps shows again in its story once its control empties: a
+  // relationship it names (a link on its words) is used. A room relationship's id is minted from
+  // its key (`orderedRelationshipId`), so it names one relationship in the whole package
+  const glossary = glossaryPartOf(pkg);
+  const kept = glossary === null ? new Set<string>() : usesOf(glossary).relationships;
   const queue = [...doc.stories.keys()].filter((name) => !added.has(name));
   const seen = new Set(queue);
   for (let owner = queue.pop(); owner !== undefined; owner = queue.pop()) {
@@ -331,7 +317,8 @@ function reach(
       if (relationship.owner !== owner) continue;
       const pointsAt = 'resource' in relationship.target ? relationship.target.resource : undefined;
       const target = pointsAt === undefined ? undefined : shown.get(pointsAt);
-      const used = ids === null || isRelationshipUsed(relationship, ids, target);
+      const used =
+        ids === null || kept.has(relationship.id) || isRelationshipUsed(relationship, ids, target);
       if (!used && !drawings.has(relationship.id)) continue;
       if (pointsAt !== undefined) {
         // A target that does not show takes its relationship with it
@@ -475,7 +462,7 @@ function writeRelationships(
     }));
   const written = withPart(next, {
     ...rels,
-    root: withChildren(rels.root, [...rels.root.children, ...records]),
+    root: withChildren(rels.root, inKeyOrder(rels.root.children, rows, records)),
   });
   const relationships = new Map(written.relationships);
   relationships.set(owner, [...(written.relationships.get(owner) ?? []), ...internal]);
@@ -484,6 +471,32 @@ function writeRelationships(
     relationships,
     externalTargets: [...written.externalTargets, ...external],
   });
+}
+
+/**
+ * An owner's relationships with the new ones (`records`, in the key order of `rows`), each before
+ * the first one the owner holds under a later key the room minted. A fold keeps the room's
+ * relationships to a story in the file and gives the others back, so those go to their places.
+ */
+function inKeyOrder(
+  children: readonly OoxmlNode[],
+  rows: readonly RelationshipRow[],
+  records: readonly OoxmlElement[]
+): OoxmlNode[] {
+  const out: OoxmlNode[] = [];
+  let next = 0;
+  for (const child of children) {
+    const id = child.kind === 'textValue' ? undefined : attributeOf(child, 'Id');
+    const key = id === undefined ? undefined : orderedRelationshipKey(id);
+    while (key !== undefined && next < rows.length && rows[next]!.key < key) {
+      out.push(records[next]!);
+      next += 1;
+    }
+
+    out.push(child);
+  }
+
+  return [...out, ...records.slice(next)];
 }
 
 /** The relationships that are written, in their owners' relationship parts. */
@@ -512,14 +525,6 @@ function withRelationships(
       }))
     );
   return next;
-}
-
-function targetOf(doc: OrderedDocument, resource: OrderedRelationshipResource, owner: string) {
-  if ('external' in resource.target) return resource.target.external;
-  const target = doc.resources.added.get(resource.target.resource);
-  if (!target || (target.kind !== 'media' && target.kind !== 'story' && target.kind !== 'part'))
-    throw new OrderedRefusal('unknown-address', `no part for ${resource.key}`);
-  return targetFrom(owner, target.part);
 }
 
 /** A part of the main document's by relationship type, or null. */
@@ -869,33 +874,6 @@ function withoutBullets(element: OoxmlElement, leftOut: ReadonlySet<string>): Oo
   }
 
   return withChildren(element, children);
-}
-
-/** The settings writes of accepted suggestions, replayed in the order changes made them. */
-function withSettings(pkg: OoxmlPackage, doc: OrderedDocument): OoxmlPackage {
-  let next = pkg;
-  for (const resource of doc.resources.added.values()) {
-    if (resource.kind !== 'setting') continue;
-    if (doc.suggestions.get(resource.suggestion)?.status !== 'accepted') continue;
-    const { op } = resource;
-    if (op.op === 'setNoteProperties') {
-      next = writeDocumentNoteProperties(next, { ...op, scope: 'document' }) ?? next;
-      continue;
-    }
-
-    if (op.op === 'setDocumentProperties') {
-      next = withDocumentProperties(next, op.values) ?? next;
-      continue;
-    }
-
-    // The engine's own settings write (Protect Document; even and odd pages)
-    const applied = applyHeaderFooterLifecycleOp(next, op);
-
-    // The engine answers a write that changes nothing with a refusal; the package stays
-    if (applied.ok) next = applied.package;
-  }
-
-  return next;
 }
 
 /**

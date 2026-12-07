@@ -1,0 +1,17 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A prompt shown again from a glossary block took every mark the block held: in the editor alone, a block an earlier build wrote showed the body's comment markers twice and put the block's own bookmark in the body. Typed words over a prompt inside a bookmark moved the bookmark's end before the control. The words a file's pending deletion struck in a prompt stayed beside a value, a typed character landed inside the deletion, and a suggestion there was refused. A reject of an insertion that held a bookmark's end, with its start outside, took the end away. After a reopen, a room that showed a prompt again from its glossary block gave the block's insertions and deletions to the control and dropped them, so a reject showed a file's pending deletion as plain words, and its card was gone.",
+  "after": "A prompt shown again from a block takes only a comment's marker that the body lacks, of a comment the file holds, as the room already did (promptBlocksFor). Typed words take the prompt's place inside the bookmark. A prompt's struck words go with the prompt and the glossary keeps them, so a reject shows them again (replacedContentOf). A decision that removes a revision wrapper keeps a bookmark marker whose other half is outside it (partlyRemovedBookmarkMarkers). A room shows such a prompt with its insertions and deletions, each a suggestion of its own again, as the engine shows them and as the room did before a reopen (RevisionReader.forPrompt, promptUnits).",
+  "reason": "Change messages, the change log and its kinds keep their meaning, and the Yjs document format and the checkpoint format do not change. The room's verdicts do not change: its prompt units already took the same comment markers, and the fills it allowed still apply. A prompt shown again after a reopen now holds its block's insertions and deletions, so a room that replays a log holding such a decision shows them, as the engine does; the suggestion is made when the prompt shows, as the engine's review item appears then. Ordered rooms are not deployed yet, so no room needs a migration.",
+  "tests": [
+    "packages/core/src/editor/__tests__/suggesting-control-prompt-marks.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/prompt-block-marks-fold.test.ts",
+    "packages/core/src/store/__tests__/placeholder-materialize.test.ts",
+    "packages/core/src/store/__tests__/revision-bookmark-markers.test.ts",
+    "packages/core/src/editor/__tests__/control-prompt-bookmark-deletion.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-policy-prompt-marks.test.ts"
+  ],
+  "changeset": "prompt-blocks-bookmarks-deletions",
+  "migration": null
+}

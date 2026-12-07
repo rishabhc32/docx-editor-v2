@@ -8,7 +8,11 @@ import {
   decodeCheckboxGlyph,
   isInlineControl,
 } from './content-control-checkbox.ts';
-import { valueContent, withParagraphDiff } from './content-control-value-content.ts';
+import {
+  replacedContentOf,
+  valueContent,
+  withParagraphDiff,
+} from './content-control-value-content.ts';
 import { applySplitAtBlockPrompt } from './content-control-prompt-enter.ts';
 import { applyFieldResultOp, isFieldResultOp } from './tree-op-field-results.ts';
 import { removeCoveredTextFormDefinitions } from './text-form-field-deletion.ts';
@@ -47,7 +51,6 @@ import {
 } from '../package/ooxml-tree.ts';
 import {
   applyEdits,
-  createMarkContainerIdAllocator,
   createNodeIdAllocator,
   findNode,
   insertChildren,
@@ -57,7 +60,10 @@ import {
   type EditOptions,
 } from '../package/ooxml-edit.ts';
 import { wmlFreshNamespaceContextAt } from '../package/wml-namespace.ts';
-import { contentControlLevelOf } from '../package/content-control-nodes.ts';
+import {
+  contentControlLevelOf,
+  contentControlPropertiesOf as contentControlSummaryOf,
+} from '../package/content-control-nodes.ts';
 import {
   applyTrackedContentControlValue,
   keepingPrompt,
@@ -91,9 +97,9 @@ import {
   fnv1a32,
 } from '../package/para-id.ts';
 import { actorScopedSeed } from '../package/actor-scoped-ids.ts';
+import { dateControlValue } from './content-control-dates.ts';
 import {
   TEXT_DEPS,
-  attributeValueOf,
   checkboxPayloadOf,
   cloneWithNewIds,
   contentControlContentOf,
@@ -101,7 +107,6 @@ import {
   contentControlUnwrapPayload,
   contentControlValueTypeOf,
   findContentControl,
-  formatSdtDateDisplay,
   fromEdit,
   innermostContentControlAround,
   isContentControlNode,
@@ -113,7 +118,6 @@ import {
   listItemsOf,
   leavesInlineContainer,
   namedChild,
-  normalizeSdtFullDate,
   ok,
   paragraphPropertiesNodeOf,
   parentOf,
@@ -211,6 +215,7 @@ import {
 import {
   promptInsertionOffset,
   restoreEmptiedPlaceholder,
+  withOwnEmptiedPrompts,
 } from './content-control-prompt-restore.ts';
 
 /** The one run-level element each insert op places, shared by its tracked and untracked arms. */
@@ -291,9 +296,11 @@ function applyValidatedTreeOp(part: OoxmlPart, op: TreeDocOp, options?: EditOpti
       // The caret's paragraph is the one the prompt is emptied into, so the insert below
       // still finds it. A prompt whose content cannot be emptied in place is refused, not
       // flattened by the insertion path: that path would replace the wrapped cell too.
+      // The words take the prompt's place inside the marks around it, as a value does: the
+      // emptied prompt is no point bookmark for them to follow (`withBookmarkEditRules`).
       const emptied = clearPlaceholder(part, prompt.control.id, options, op.paragraphId);
       if (!emptied) return { ok: false, reason: 'unsupported' };
-      const result = applyTreeOp(
+      const result = applyValidatedTreeOp(
         emptied,
         {
           ...untracked,
@@ -540,7 +547,8 @@ function applyValidatedTreeOp(part: OoxmlPart, op: TreeDocOp, options?: EditOpti
         if (promptHoldsRange(part, paragraph.id, op.start, op.end)) {
           return promptKept(part, paragraph.id);
         }
-        return applyDeleteTracked(part, paragraph, op.start, op.end, op.revision, options);
+        const deleted = applyDeleteTracked(part, paragraph, op.start, op.end, op.revision, options);
+        return withOwnEmptiedPrompts(paragraph, deleted, options);
       }
       return applyDeleteText(part, paragraph, op.start, op.end, options);
     case 'insertHyperlink':
@@ -1112,8 +1120,10 @@ function applyPlaceholderReplace(
   const inline = contentControlLevelOf(control) === 'inline';
   // The inserted content becomes the display run inside whatever the prompt wrapped, so a
   // prompt around a cell keeps the cell. Content no insertion can stand in for is refused.
+  const prompt = replacedContentOf(control);
+  if (prompt === null) return { ok: false, reason: 'unsupported' };
   const contentChildren = valueContent(
-    contentControlContentOf(control),
+    prompt,
     (properties) => runElement(nextId, properties ? [properties, ...nodes] : nodes),
     nextId,
     inline
@@ -2131,8 +2141,10 @@ function applySetContentControlValue(
   // The value becomes one run inside whatever structure the control wraps. False means the
   // content is a shape no value can stand in for, and the caller refuses instead of flattening.
   const setTextContent = (display: string): boolean => {
+    const replaced = replacedContentOf(nextControl);
+    if (replaced === null) return false;
     const children = valueContent(
-      contentControlContentOf(nextControl),
+      replaced,
       (properties) =>
         runElement(
           nextId,
@@ -2272,12 +2284,12 @@ function applySetContentControlValue(
       break;
     }
     case 'date': {
-      const properties = contentControlPropertiesOf(control);
-      const date = sdtPrChild(properties, 'date');
-      const format = attributeValueOf(sdtPrChild(date, 'dateFormat'), 'val');
-      const iso = normalizeSdtFullDate(value);
-      const display = iso ? formatSdtDateDisplay(iso, format) : null;
-      if (iso === null || display === null) return { ok: false, reason: 'invalidArgs' };
+      const picked = dateControlValue(value, contentControlSummaryOf(control).date);
+      if (typeof picked === 'string') {
+        return { ok: false, reason: picked };
+      }
+
+      const { fullDate: iso, text: display } = picked;
       nextControl = withUpdatedProperties(nextControl, (props) => {
         const dateNode = sdtPrChild(props, 'date');
         if (!dateNode) return clearShowingPlaceholder(props);
@@ -2516,7 +2528,6 @@ function applySplit(
   tailStyleId?: string | null
 ): TreeOpResult {
   const nextId = createNodeIdAllocator(part);
-  const markId = createMarkContainerIdAllocator(part);
   const { children, segments, endIds } = fieldSplitChildren(paragraph, [offset], nextId);
   const atomEnds = atomUnitEnds(segments);
   const headChildren: OoxmlNode[] = [];
@@ -2587,7 +2598,7 @@ function applySplit(
         )
       : [],
     children: (() => {
-      const tailPPr = withTailStyle(pPr, tailStyleId, nextId, markId);
+      const tailPPr = withTailStyle(pPr, tailStyleId, nextId);
       return tailPPr ? [tailPPr, ...tailChildren] : tailChildren;
     })(),
   } as unknown as OoxmlNode;
@@ -2865,7 +2876,6 @@ function applySplitMany(
   options?: EditOptions
 ): TreeOpResult {
   const nextId = createNodeIdAllocator(part);
-  const markId = createMarkContainerIdAllocator(part);
   const { children, segments, endIds } = fieldSplitChildren(paragraph, offsets, nextId);
   const atomEnds = atomUnitEnds(segments);
   const pPr = paragraphPropertiesNodeOf(paragraph);
@@ -2946,9 +2956,7 @@ function applySplitMany(
       prefix: 'w',
       namespaceBindings: [],
       attributes: tailIdentityAttributes[piece] ?? [],
-      children: source
-        ? [cloneSplitProperties(source, nextId, markId), ...pieces[piece]!]
-        : pieces[piece]!,
+      children: source ? [cloneSplitProperties(source, nextId), ...pieces[piece]!] : pieces[piece]!,
     } as unknown as OoxmlNode);
   }
 

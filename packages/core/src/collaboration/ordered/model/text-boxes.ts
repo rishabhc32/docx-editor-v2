@@ -1,5 +1,6 @@
 // Text box stories: their names, and the index from each one to the object that holds it.
 
+import { isHidden, itemAt } from './document.ts';
 import type { OrderedDocument, OrderedItem, OrderedItemAddress } from './types.ts';
 import { recordUndo } from './undo-record.ts';
 
@@ -72,15 +73,58 @@ export function registerTextBox(
   });
 }
 
+/** Every text box story's host, by its name, in the order they were recorded. */
+export function textBoxHostsOf(doc: OrderedDocument): ReadonlyMap<string, OrderedTextBoxHost> {
+  return INDEXES.get(doc)?.byName ?? new Map();
+}
+
 /** The host of a text box story, or null for any other story. */
 export function textBoxHostOf(doc: OrderedDocument, name: string): OrderedTextBoxHost | null {
   return INDEXES.get(doc)?.byName.get(name) ?? null;
+}
+
+/** The object that holds a text box story; null for any other story, or a box with no object. */
+export function textBoxObjectOf(doc: OrderedDocument, name: string): OrderedItem | null {
+  const host = textBoxHostOf(doc, name);
+  const holder = host === null ? undefined : doc.stories.get(host.host);
+  return host === null || holder === undefined ? null : itemAt(holder, host.atom);
+}
+
+/**
+ * Whether a story is a text box whose object no longer shows: its insertion rejected or taken
+ * back, or its deletion accepted. Compose writes no such text box, so nothing in it shows. A
+ * struck object still shows, as Word shows it.
+ */
+export function textBoxGone(doc: OrderedDocument, name: string): boolean {
+  if (textBoxHostOf(doc, name) === null) {
+    return false;
+  }
+
+  const object = textBoxObjectOf(doc, name);
+  return object === null || isHidden(doc, object);
 }
 
 /** The text box stories an object holds, by name, in node order. */
 export function textBoxesOfAtom(doc: OrderedDocument, atom: OrderedItem): readonly string[] {
   if (atom.kind !== 'atom') return [];
   return INDEXES.get(doc)?.byAtom.get(atomKey(atom)) ?? [];
+}
+
+/** Whether an item that shows in one of an object's text boxes passes `test`. */
+export function textBoxesShow(
+  doc: OrderedDocument,
+  atom: OrderedItem,
+  test: (item: OrderedItem) => boolean
+): boolean {
+  for (const name of textBoxesOfAtom(doc, atom)) {
+    for (const item of doc.stories.get(name)?.tree.items() ?? []) {
+      if (!isHidden(doc, item) && test(item)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /** Whether a document has text box stories at all (a cheap test for the common case). */

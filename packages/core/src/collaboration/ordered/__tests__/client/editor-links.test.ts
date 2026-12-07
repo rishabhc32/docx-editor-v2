@@ -26,7 +26,7 @@ import {
   alone,
   converged,
   linkAddresses,
-  roomFile,
+  exportedRoom,
   sameAsAlone,
   select,
   storyAsRead,
@@ -70,7 +70,7 @@ describe('links made by the organiser (tracking off)', () => {
       (e) => (select(e, 2, 0), e.exec(link('https://c.example/', { text: 'See ' }))),
       (e) => (select(e, 1, 0, 3), e.exec(link('#_Toc1'))),
     ]);
-    const saved = roomFile(room.room.document, FILE);
+    const saved = exportedRoom(room, FILE);
     expect(storyAsRead(saved)).toContain('w:anchor="_Toc1"');
     expect(linkAddresses(saved)).toEqual(['https://c.example/', 'https://example.com/old']);
   });
@@ -79,7 +79,7 @@ describe('links made by the organiser (tracking off)', () => {
     const step: Act = (e) => (select(e, 0, 4, 7), e.exec(link('https://a.example/')));
     const { room } = await sameAsAlone(NO_LINK_STYLE, 'edit', [step]);
     const editorAlone = await alone(NO_LINK_STYLE, 'Ana', 'edit', step);
-    const saved = roomFile(room.room.document, NO_LINK_STYLE);
+    const saved = exportedRoom(room, NO_LINK_STYLE);
     expect(styleAsRead(saved, 'Hyperlink')).not.toBeNull();
     expect(styleAsRead(saved, 'Hyperlink')).toBe(styleAsRead(editorAlone, 'Hyperlink'));
   });
@@ -88,18 +88,18 @@ describe('links made by the organiser (tracking off)', () => {
     const room = localRoom();
     const olive = await join(room, 'Olive', { mode: 'edit', login: ORGANISER });
     const ana = await join(room, 'Ana');
-    const original = storyAsRead(roomFile(room.room.document, FILE));
+    const original = storyAsRead(exportedRoom(room, FILE));
     await act(olive, (e) => (select(e, 0, 4, 7), e.exec(link('https://a.example/'))));
-    const linked = storyAsRead(roomFile(room.room.document, FILE));
+    const linked = storyAsRead(exportedRoom(room, FILE));
     await act(olive, (e) => (select(e, 0, 5), e.exec({ type: 'removeHyperlink' })));
     await act(olive, (e) => e.surface?.undo());
-    expect(storyAsRead(roomFile(room.room.document, FILE))).toBe(linked);
+    expect(storyAsRead(exportedRoom(room, FILE))).toBe(linked);
     await act(olive, (e) => e.surface?.undo());
-    const undone = roomFile(room.room.document, FILE);
+    const undone = exportedRoom(room, FILE);
     expect(storyAsRead(undone)).toBe(original);
     expect(linkAddresses(undone)).toEqual(['https://example.com/old']);
     await act(olive, (e) => e.surface?.redo());
-    expect(storyAsRead(roomFile(room.room.document, FILE))).toBe(linked);
+    expect(storyAsRead(exportedRoom(room, FILE))).toBe(linked);
     converged(room, [olive, ana]);
   });
 });
@@ -144,7 +144,7 @@ describe("links a party proposes (the editor's proposal: struck words and a copy
       expect(decided.ok).toBe(true);
       await settle();
       converged(room, [ana, olive]);
-      const saved = roomFile(room.room.document, FILE);
+      const saved = exportedRoom(room, FILE);
       expect(storyAsRead(saved)).not.toContain('<w:ins');
       expect(storyAsRead(saved)).not.toContain('<w:del');
       expect(linkAddresses(saved)).toEqual(
@@ -160,15 +160,15 @@ describe("links a party proposes (the editor's proposal: struck words and a copy
     const room = localRoom(FILE, { policy: suggestionsOnlyPolicy() });
     const ana = await join(room, 'Ana');
     const olive = await join(room, 'Olive', { mode: 'edit', login: ORGANISER });
-    const original = storyAsRead(roomFile(room.room.document, FILE));
+    const original = storyAsRead(exportedRoom(room, FILE));
     await act(ana, (e) => (select(e, 1, 0, 3), e.exec(link('https://c.example/'))));
-    const proposed = storyAsRead(roomFile(room.room.document, FILE));
+    const proposed = storyAsRead(exportedRoom(room, FILE));
     await act(ana, (e) => e.surface?.undo());
-    const back = roomFile(room.room.document, FILE);
+    const back = exportedRoom(room, FILE);
     expect(storyAsRead(back)).toBe(original);
     expect(linkAddresses(back)).toEqual(['https://example.com/old']);
     await act(ana, (e) => e.surface?.redo());
-    expect(storyAsRead(roomFile(room.room.document, FILE))).toBe(proposed);
+    expect(storyAsRead(exportedRoom(room, FILE))).toBe(proposed);
     converged(room, [ana, olive]);
   });
 
@@ -177,7 +177,7 @@ describe("links a party proposes (the editor's proposal: struck words and a copy
     const ana = await join(room, 'Ana');
     await act(ana, (e) => (select(e, 1, 0, 3), e.exec(link('https://c.example/'))));
     const { writeOoxmlPackage } = await import('../../../../store/package/ooxml-package.ts');
-    const bytes = writeOoxmlPackage(roomFile(room.room.document, FILE));
+    const bytes = writeOoxmlPackage(exportedRoom(room, FILE));
     for (const decision of ['accept', 'reject'] as const) {
       const again = openOrderedWordFile(bytes, { file: 2 }).document;
       // Reopened, the struck words and the linked copy are two cards (the link's edge is between
@@ -206,7 +206,7 @@ describe("links a party proposes (the editor's proposal: struck words and a copy
     // The room's refusal names the party rule's reason: not a suggestion, a package change
     expect(ana.refusals.map((r) => `${r.code}:${r.reason}`)).toContain('ordered-refused:package');
     expect(sameAsRoom(ana, room)).toBe(true);
-    expect(storyAsRead(roomFile(room.room.document, FILE))).not.toContain('<w:hyperlink');
+    expect(storyAsRead(exportedRoom(room, FILE))).not.toContain('<w:hyperlink');
   });
 });
 
@@ -231,7 +231,7 @@ describe('links while several people edit', () => {
     olive.editor.exec({ type: 'removeHyperlink' });
     await settle();
     converged(room, [ana, olive]);
-    const story = storyAsRead(roomFile(room.room.document, linked));
+    const story = storyAsRead(exportedRoom(room, linked));
     expect(story).not.toContain('<w:hyperlink');
     expect(story).toContain('X');
   });
@@ -280,7 +280,7 @@ describe('links while several people edit', () => {
     // Ana proposes a new address: the words struck, and a copy of the words that show
     await act(ana, (e) => (select(e, 0, 5), e.exec(link('https://d.example/'))));
     converged(room, [ana, bob, olive]);
-    const story = storyAsRead(roomFile(room.room.document, linked));
+    const story = storyAsRead(exportedRoom(room, linked));
     expect(story).not.toContain('X');
     expect(story).toMatch(
       /<w:hyperlink r:id="https:\/\/d\.example\/"[^>]*>(?:(?!<\/w:hyperlink>).)*>fee</
