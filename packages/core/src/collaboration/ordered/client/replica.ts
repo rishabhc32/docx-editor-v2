@@ -3,7 +3,7 @@
 
 import type { ContentLockPolicy } from '../../../store/package/ooxml-edit.ts';
 import { applyOrderedChange } from '../change/apply.ts';
-import { orderedChangeId, orderedIdMinter } from '../change/ids.ts';
+import { orderedChangeId, orderedIdMinter, parseOrderedChangeId } from '../change/ids.ts';
 import type { OrderedChange, OrderedStampedChange } from '../change/types.ts';
 import type { OrderedChangeOutcome } from '../change/apply.ts';
 import type { OrderedPerson } from '../model/person.ts';
@@ -26,6 +26,15 @@ interface Pending {
   dirty: OrderedDirty;
   /** The local time it was made, and its date until the room stamps it: kept on every apply. */
   readonly made: number;
+  readonly date: string;
+}
+
+/** A change of this person a copy of the room's next file takes over (`OrderedReplica.carried`). */
+export interface OrderedCarriedChange {
+  readonly change: OrderedChange;
+  /** The room ordered it after its last save, as far as this copy heard. */
+  readonly ordered: boolean;
+  /** Its date until the room stamps it. */
   readonly date: string;
 }
 
@@ -68,6 +77,11 @@ export interface OrderedReplicaOptions {
   readonly onApplyError?: (error: unknown, change: OrderedChange) => void;
   /** The room's relaxation of content-control locks, from `welcome`. */
   readonly contentLockPolicy?: ContentLockPolicy;
+  /**
+   * The last counter an earlier copy of this session gave in the namespace: a copy of the room's
+   * next file counts on past it, as the room may have ordered a change of it. Default 0.
+   */
+  readonly counter?: number;
 }
 
 export class OrderedReplica {
@@ -93,6 +107,12 @@ export class OrderedReplica {
     this.#clock = new OrderedRoomClock(options.now);
     this.#onApplyError = options.onApplyError;
     this.#contentLockPolicy = options.contentLockPolicy;
+    this.#counter = options.counter ?? 0;
+  }
+
+  /** The last counter this copy gave in the namespace. */
+  get counter(): number {
+    return this.#counter;
   }
 
   /**
@@ -127,6 +147,14 @@ export class OrderedReplica {
       }
 
     return out;
+  }
+
+  /** Whether every pending change made before change `id` (a lower counter) was sent. */
+  sentBefore(id: string): boolean {
+    const counter = parseOrderedChangeId(id)?.counter ?? 0;
+    return this.#pending.every(
+      (p) => p.sent || (parseOrderedChangeId(p.change.id)?.counter ?? 0) > counter
+    );
   }
 
   /** After the connection dropped: nothing counts as sent, the next connection sends all. */
@@ -367,6 +395,42 @@ export class OrderedReplica {
     const refused: OrderedClientRefusalReport[] = [];
     this.#applyPending(dirty, refused);
     return { dirty, refused };
+  }
+
+  /**
+   * This person's changes the room may not hold, in order, for a copy of the room's next file
+   * (design D14): the ones it ordered after its last save, as `rollbackToSaved` makes them pending
+   * again, then the pending ones.
+   */
+  carried(): OrderedCarriedChange[] {
+    const unsaved = this.#tail.filter((entry) => entry.own);
+    return [
+      ...unsaved.map((entry) => ({
+        change: withoutStamp(entry.change),
+        ordered: true,
+        date: entry.change.at,
+      })),
+      ...this.#pending.map(({ change, date }) => ({ change, ordered: false, date })),
+    ];
+  }
+
+  /**
+   * Queue changes an earlier copy of this session carried over, in order, unsent, and apply them
+   * here. One that does not apply goes, refused by name, as a pending change not sent yet does.
+   */
+  adopt(changes: readonly OrderedCarriedChange[]): OrderedCycle {
+    return this.#cycle(() => {
+      for (const { change, date } of changes) {
+        this.#pending.push({
+          change,
+          record: null,
+          sent: false,
+          dirty: new OrderedDirty(),
+          made: this.#clock.local(),
+          date,
+        });
+      }
+    });
   }
 
   #ownId(id: string): boolean {

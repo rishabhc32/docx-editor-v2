@@ -116,6 +116,18 @@ export class OrderedMedia {
     return ready;
   }
 
+  /**
+   * The room moved to its next file, whose storage holds only the media the file names (design
+   * D14): no blob counts as stored or uploading any more. A refusal stays.
+   */
+  forgetStored(): void {
+    for (const [sha256, state] of this.#uploads) {
+      if (typeof state !== 'object') {
+        this.#uploads.delete(sha256);
+      }
+    }
+  }
+
   /** The storage holds the blob: a change may name it now. */
   markStored(sha256: string): void {
     this.#uploads.set(sha256, 'stored');

@@ -165,6 +165,10 @@ export async function join(
     readonly wordFile?: Uint8Array;
     /** How the host reads the base a checkpoint names. Default: the test store of bases. */
     readonly wordBase?: OrderedCollaborationOptions['wordBase'];
+    /** How the host reads the room's file. Default: `wordFile`'s first file. */
+    readonly roomFile?: OrderedCollaborationOptions['roomFile'];
+    /** The client's `onFileFollowed` option. */
+    readonly onFileFollowed?: OrderedCollaborationOptions['onFileFollowed'];
     readonly transport?: OrderedTransport;
     /** How the host stores new pictures. Default: the room's storage, as this login. */
     readonly upload?: OrderedMediaUploader;
@@ -199,7 +203,8 @@ export async function join(
     code: CODE,
     identity: { actorId: person.id, name },
     person,
-    roomFile: async (_location, file) => roomFileOf(options.wordFile ?? FILE, file),
+    roomFile:
+      options.roomFile ?? (async (_location, file) => roomFileOf(options.wordFile ?? FILE, file)),
     wordBase: options.wordBase ?? readWordBase,
     onRefused: (report) => refusals.push(report),
     // Pictures read back from the room's storage, by hash (design D14)
@@ -217,6 +222,7 @@ export async function join(
     ...(options.offlineEditing === undefined ? {} : { offlineEditing: options.offlineEditing }),
     ...(options.onApplyError === undefined ? {} : { onApplyError: options.onApplyError }),
     ...(options.namespace === undefined ? {} : { namespace: options.namespace }),
+    ...(options.onFileFollowed === undefined ? {} : { onFileFollowed: options.onFileFollowed }),
   });
   const container = document.createElement('div');
   document.body.append(container);

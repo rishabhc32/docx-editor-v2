@@ -1,0 +1,12 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A room's close removed the paragraph mark that a note keeps when its text was struck and the strike accepted, so the next file wrote the note with no paragraph, where the room showed one empty paragraph.",
+  "after": "The close keeps the last mark of each note that stays, so the next file shows the note as the room did.",
+  "reason": "Only the cleanup at a close changes. The live room and the checkpoint format are unchanged, and a checkpoint written before the fix still opens: its note shows no paragraph until the note's next edit.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/note-moves-fold.test.ts"
+  ],
+  "changeset": null,
+  "migration": null
+}

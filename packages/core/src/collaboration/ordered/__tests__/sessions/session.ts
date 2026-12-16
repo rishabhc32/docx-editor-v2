@@ -12,7 +12,7 @@
 //    cleans the room (`compactOrdered`) with no change a person sees, and every copy with it.
 
 import { expect } from 'bun:test';
-import { readOoxmlPackage, type OoxmlPackage } from '../../../../store/package/ooxml-package.ts';
+import type { OoxmlPackage } from '../../../../store/package/ooxml-package.ts';
 import {
   canonicalOoxmlFingerprint,
   serializeOoxmlPart,
@@ -26,7 +26,7 @@ import { composeOrderedPart } from '../../compose/compose.ts';
 import { orderedPackageBytes } from '../../compose/package.ts';
 import type { OrderedResourceOptions } from '../../compose/resources.ts';
 import { orderedCards } from '../../decide.ts';
-import { loadOrderedPackage } from '../../load/load.ts';
+import { openOrderedWordFile } from '../../client/open.ts';
 import { setStatus } from '../../model/mutations.ts';
 import type { OrderedDocument } from '../../model/types.ts';
 import { takeBack, withUndoRecord } from '../../model/undo-record.ts';
@@ -108,6 +108,33 @@ function checkDecisionOrders(doc: OrderedDocument, rand: () => number, label: st
     });
 }
 
+const W14 = 'http://schemas.microsoft.com/office/word/2010/wordml';
+const PARAGRAPH_IDS: ReadonlySet<string> = new Set(['paraId', 'textId']);
+
+/**
+ * A fingerprint without Word's paragraph ids (`w14:paraId`, `w14:textId`): a page's open gives
+ * each paragraph its own, which a fixture loaded without them lacks.
+ */
+function withoutParagraphIds(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return value;
+  }
+
+  if (value[0] === 'element') {
+    const [kind, space, name, attributes, children] = value as [
+      string,
+      string,
+      string,
+      [string, string, string][],
+      unknown[],
+    ];
+    const kept = attributes.filter(([ns, local]) => !(ns === W14 && PARAGRAPH_IDS.has(local)));
+    return [kind, space, name, kept, children.map(withoutParagraphIds)];
+  }
+
+  return value.map(withoutParagraphIds);
+}
+
 /**
  * The saved file reopens with the same view; and every suggestion decided at once, both ways,
  * gives the same, but for the suggestions a documented limit of Word's form covers, which stay
@@ -120,12 +147,15 @@ export function checkSaveAndLoad(
   base: OoxmlPackage = sessionPackage(),
   options: OrderedResourceOptions = {}
 ): number {
-  const read = readOoxmlPackage(orderedPackageBytes(doc, base, options), {});
-  if (!read.ok) throw new Error(`${label}: the saved file does not open: ${read.reason}`);
-  const again = loadOrderedPackage(read.package);
+  // Opened as a page and a room open a Word file, which also gives an empty control its prompt
+  const again = openOrderedWordFile(orderedPackageBytes(doc, base, options), {
+    file: doc.file + 1,
+  }).document;
   const fingerprints = (d: OrderedDocument) =>
     [...d.stories.keys()].map((name) =>
-      canonicalOoxmlFingerprint(composeOrderedPart(d, name).part)
+      JSON.stringify(
+        withoutParagraphIds(JSON.parse(canonicalOoxmlFingerprint(composeOrderedPart(d, name).part)))
+      )
     );
   expect({ label, view: fingerprints(again) }).toEqual({ label, view: fingerprints(doc) });
   const limited = wordFormLimited(doc);

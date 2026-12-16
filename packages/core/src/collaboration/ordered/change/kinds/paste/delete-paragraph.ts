@@ -1,5 +1,9 @@
 // The `delete-paragraph` change kind (group 9.10): a whole paragraph removed with tracking off.
 
+import { findNode } from '../../../../../store/package/ooxml-edit.ts';
+import type { OoxmlPart } from '../../../../../store/package/ooxml-tree.ts';
+import { paragraphIdsWithin } from '../../../../../store/store/tree-op-blocks.ts';
+import { parentOf } from '../../../../../store/store/tree-op-nodes.ts';
 import { orderedViewParagraph } from '../../../compose/compose.ts';
 import { strikeItems, type Ctx } from '../../../edits/context.ts';
 import { engineOnView } from '../../../edits/control-shell.ts';
@@ -9,6 +13,7 @@ import { shownItemAt } from '../../../edits/places.ts';
 import { insertedPending, isHidden } from '../../../model/document.ts';
 import { OrderedRefusal } from '../../../model/refusal.ts';
 import type { OrderedStory } from '../../../model/types.ts';
+import { isControlContent } from '../../../ooxml-nodes.ts';
 import { siblings } from '../../../placement.ts';
 import { refuseLockedPlace, refuseLockedWithin } from '../../../locked-content.ts';
 import { fieldPath, required } from '../../read.ts';
@@ -29,6 +34,16 @@ export interface OrderedDeleteParagraphChange extends OrderedEditBase {
   readonly mark: OrderedChangeAddress;
 }
 
+/**
+ * Whether the engine's removal of `paragraph` leaves the control around it with no paragraph: Word
+ * keeps one in a control, where the control's prompt shows.
+ */
+function emptiesControl(view: OoxmlPart, result: OoxmlPart, paragraph: string): boolean {
+  const parent = parentOf(view, paragraph);
+  const left = parent && isControlContent(parent) ? findNode(result, parent.id) : null;
+  return left !== null && paragraphIdsWithin(left).length === 0;
+}
+
 /** Remove the shown paragraph a mark ends: its text, then its mark by a join or alone. */
 function deleteParagraph(ctx: Ctx, story: OrderedStory, address: OrderedChangeAddress): void {
   const mark = shownItemAt(ctx.doc, story, address, 'mark');
@@ -46,11 +61,16 @@ function deleteParagraph(ctx: Ctx, story: OrderedStory, address: OrderedChangeAd
   // and the paragraph a note, a cell or a section's end keeps
   refuseLockedPlace(ctx, p.blocks);
   refuseLockedWithin(ctx, p.items, true);
-  engineOnView(ctx, { op: 'deleteBlock', blockId: p.id });
+  const { view, result } = engineOnView(ctx, { op: 'deleteBlock', blockId: p.id });
 
   // The text first: every view offset of the paragraphs after it stays where it is
   if (p.chars.length > 0) {
     directDelete(ctx, p, 0, p.chars.length);
+  }
+
+  // A control's only paragraph keeps its mark: its text went, and the control shows its prompt
+  if (emptiesControl(view, result, p.id)) {
+    return;
   }
 
   const after = orderedViewParagraph(ctx.doc, story.name, index);

@@ -10,12 +10,15 @@ import {
   type OrderedServerMessage,
   type OrderedServerPresenceMessage,
 } from '../protocol/messages.ts';
+import type { OoxmlPackage } from '../../../store/package/ooxml-package.ts';
 import { allowWritersPolicy, type OrderedActor, type OrderedRoomPolicy } from '../room/policy.ts';
 import { admitOrderedPresence } from '../room/presence.ts';
 import { ORDERED_RESOURCE_LIMITS } from '../change/resources.ts';
+import { orderedNamedMedia } from '../model/file-media.ts';
 import { checkedPerson } from '../model/person.ts';
 import { orderedBlobHash } from '../protocol/blobs.ts';
 import { OrderedRoom } from '../room/room.ts';
+import { closeOrderedRoom, type OrderedRoomClose } from './close.ts';
 import { isOrderedMediaBytes } from './media-check.ts';
 import type { OrderedMediaUploader } from './media-uploads.ts';
 import { openOrderedCheckpoint } from './open.ts';
@@ -60,6 +63,8 @@ interface Peer {
   readonly events: OrderedConnectionEvents;
   namespace: string | null;
   open: boolean;
+  /** Told to load again: what it sends after that gets no answer, as the room is gone for it. */
+  reloaded: boolean;
 }
 
 const later = (run: () => void): void => {
@@ -80,6 +85,12 @@ export class OrderedLocalRoom {
   readonly #presence = new Map<Peer, OrderedServerPresenceMessage>();
   /** The media the room's storage holds, by SHA-256: kept across restarts, as storage is. */
   readonly #blobs: Map<string, Uint8Array>;
+  /** The room's files by the location `welcome` names: the first one and each close's. */
+  readonly #files = new Map<string, Uint8Array>();
+  #file: number;
+  #roomFile: Uint8Array;
+  /** The base package of the room's open, which a close writes the next file over. */
+  #base: OoxmlPackage | null = null;
   #room: OrderedRoom;
   #saved = 0;
 
@@ -87,12 +98,18 @@ export class OrderedLocalRoom {
     this.#options = options;
     this.#deliver = options.deliver ?? later;
     this.#blobs = new Map(options.blobs);
+    this.#file = options.file;
+    this.#roomFile = options.roomFile;
+    this.#files.set(this.#fileLocation(), options.roomFile);
     this.#room = this.#open([]);
   }
 
   #open(log: readonly OrderedStampedChange[]): OrderedRoom {
-    const { roomFile, file, wordBase } = this.#options;
-    const { document } = openOrderedCheckpoint(roomFile, { file, wordBase });
+    const { document, base } = openOrderedCheckpoint(this.#roomFile, {
+      file: this.#file,
+      wordBase: this.#options.wordBase,
+    });
+    this.#base = base;
     return new OrderedRoom({
       document,
       applyChange: applyOrderedChange,
@@ -109,6 +126,11 @@ export class OrderedLocalRoom {
   /** The bytes of media the room's storage holds, by SHA-256. */
   blob(sha256: string): Uint8Array | undefined {
     return this.#blobs.get(sha256);
+  }
+
+  /** The room's file at `location`, the place `welcome` names, or undefined. */
+  roomFile(location: string): Uint8Array | undefined {
+    return this.#files.get(location);
   }
 
   /** The room core: its document and its order. */
@@ -138,7 +160,13 @@ export class OrderedLocalRoom {
     const checked = { ...login, person: checkedPerson(login.person) };
     return {
       connect: (events: OrderedConnectionEvents): OrderedConnection => {
-        const peer: Peer = { login: checked, events, namespace: null, open: true };
+        const peer: Peer = {
+          login: checked,
+          events,
+          namespace: null,
+          open: true,
+          reloaded: false,
+        };
         this.#peers.add(peer);
         this.#deliver(() => {
           if (peer.open) events.open();
@@ -189,6 +217,11 @@ export class OrderedLocalRoom {
     return `/ordered/${encodeURIComponent(this.#options.room)}/`;
   }
 
+  /** Where copies read the room's current file. */
+  #fileLocation(): string {
+    return `${this.#roomPath()}${this.#file}.docx`;
+  }
+
   /** Where copies read and store media, by hash. */
   #blobsLocation(): string {
     return `${this.#roomPath()}blobs/`;
@@ -209,6 +242,34 @@ export class OrderedLocalRoom {
   /** Send `reload` to every connection and drop it, as a room that moved to its next file does. */
   reloadAll(reason: OrderedReloadReason): void {
     for (const peer of [...this.#peers]) this.#reload(peer, reason);
+  }
+
+  /**
+   * Close the room into its next file, as a host's close does (design D14): the cleaned item list
+   * (`closeOrderedRoom`) becomes the room's file under the next number, the log starts again, the
+   * storage keeps only the media the file names, and every connection gets `reload` with `file`.
+   */
+  closeFile(): OrderedRoomClose {
+    const base = this.#base;
+    if (base === null) {
+      throw new Error('The room is not open.');
+    }
+
+    const closed = closeOrderedRoom(this.#room, base);
+    this.#file += 1;
+    this.#roomFile = closed.bytes;
+    this.#files.set(this.#fileLocation(), closed.bytes);
+    this.#room = this.#open([]);
+    this.#saved = 0;
+    const named = orderedNamedMedia(this.#room.document);
+    for (const sha256 of [...this.#blobs.keys()]) {
+      if (!named.has(sha256)) {
+        this.#blobs.delete(sha256);
+      }
+    }
+
+    this.reloadAll('file');
+    return closed;
   }
 
   /**
@@ -246,6 +307,7 @@ export class OrderedLocalRoom {
   }
 
   #reload(peer: Peer, reason: OrderedReloadReason): void {
+    peer.reloaded = true;
     this.#send(peer, { v: ORDERED_PROTOCOL_VERSION, type: 'reload', reason });
     this.#deliver(() => this.#drop(peer, `reload ${reason}`));
   }
@@ -255,7 +317,10 @@ export class OrderedLocalRoom {
   }
 
   #receive(peer: Peer, frame: string): void {
-    if (!peer.open) return;
+    if (!peer.open || peer.reloaded) {
+      return;
+    }
+
     const decoded = decodeOrderedClientMessage(
       frame,
       peer.namespace === null ? {} : { namespace: peer.namespace }
@@ -304,7 +369,7 @@ export class OrderedLocalRoom {
       return;
     }
 
-    const sameFile = file === this.#options.file;
+    const sameFile = file === this.#file;
     if ((!sameFile && last > 0) || (sameFile && last > this.#room.order)) {
       this.#reload(peer, 'file');
       return;
@@ -316,8 +381,8 @@ export class OrderedLocalRoom {
     this.#send(peer, {
       v: ORDERED_PROTOCOL_VERSION,
       type: 'welcome',
-      file: this.#options.file,
-      location: `${this.#roomPath()}${this.#options.file}.docx`,
+      file: this.#file,
+      location: this.#fileLocation(),
       blobs: this.#blobsLocation(),
       n: this.#room.order,
       saved: Math.min(this.#saved, this.#room.order),

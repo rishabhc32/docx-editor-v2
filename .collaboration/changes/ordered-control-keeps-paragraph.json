@@ -1,0 +1,12 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A room's direct deletion of a content control's only paragraph removed its mark, so the control held no paragraph and an open of the saved file gave it its prompt under new ids.",
+  "after": "The deletion keeps the control's only paragraph: its text goes and the control shows its prompt, as after an open of the saved file.",
+  "reason": "Ordered rooms admit only clients on the room's code version, and the checkpoint format is unchanged. A log replayed on the new code keeps the paragraph instead of removing it; no later change can name the removed paragraph, so every change of the log still applies.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/paste-blocks-apply.test.ts"
+  ],
+  "changeset": null,
+  "migration": null
+}

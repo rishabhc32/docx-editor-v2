@@ -58,8 +58,9 @@ const HOLDING_TOKENS: ReadonlySet<OrderedContainerToken> = new Set([
  * It removes an item hidden for good (`hiddenForGood`) that nothing reads (`deadItems`): no
  * comment range, field slot, split control's part or kept note names it, nothing it holds or its
  * container holds stays, no container that reads what it held holds it, no row keeps it as a
- * removed cell, and it is not the last item of a space that keeps one (a typed item grows into
- * the next offsets of its space, so an address is never used again). A removed address then
+ * removed cell, it is not the last item of a space that keeps one (a typed item grows into
+ * the next offsets of its space, so an address is never used again), and it is not the last mark
+ * of a note that stays (a note keeps a paragraph). A removed address then
  * names no item, and every reader refuses it (`unknown-address`). The paragraph or block that
  * drew a removed item is still drawn from the items (`rebuilt`). It keeps every suggestion, with
  * its version: a change record in a part the list does not hold (a prompt in the glossary) names
@@ -240,6 +241,7 @@ function storyDeadItems(
       keepAround(all, dead),
       keepRemovedCells(all, dead),
       keepSpaceEnds(story, dead),
+      keepNoteEnds(all, dead),
     ].includes(true);
   }
 
@@ -406,6 +408,29 @@ function keepSpaceEnds(story: OrderedStory, dead: Set<OrderedItem>): boolean {
     if (last !== undefined && dead.has(last) && list.some((item) => !dead.has(item))) {
       dead.delete(last);
       changed = true;
+    }
+  }
+
+  return changed;
+}
+
+/**
+ * Keep the last mark of each note that stays: a note keeps a paragraph, so compose draws that
+ * mark when a decision took it away (`endsNote` in `compose/blocks.ts`). True when it kept one.
+ */
+function keepNoteEnds(all: readonly OrderedItem[], dead: Set<OrderedItem>): boolean {
+  let changed = false;
+  let last: OrderedItem | null = null;
+  for (const item of all) {
+    if (item.kind === 'mark') {
+      last = item;
+    } else if (item.kind === 'close' && item.token === 'note') {
+      if (last !== null && dead.has(last) && !dead.has(item)) {
+        dead.delete(last);
+        changed = true;
+      }
+
+      last = null;
     }
   }
 

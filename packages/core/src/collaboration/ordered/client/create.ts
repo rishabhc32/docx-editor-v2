@@ -1,30 +1,33 @@
-import type {
-  CollaborationEditorPosition,
-  CollaborationIdentity,
-  EditorCollaborationSession,
-} from '../../index.ts';
+import type { CollaborationEditorPosition, CollaborationIdentity } from '../../index.ts';
 import type { CollaborationFailureCode } from '../../failure.ts';
-import type { OoxmlPackageLimits } from '../../../store/package/ooxml-package.ts';
 import { orderedSeenCards } from '../change/apply-decide.ts';
 import { orderedKindSpecOf } from '../change/kinds/registry.ts';
 import {
   isOrderedEditChange,
   type OrderedChange,
+  type OrderedDecideChange,
   type OrderedStampedChange,
 } from '../change/types.ts';
 import { orderedPackageBytes } from '../compose/package.ts';
+import { orderedNamedMedia } from '../model/file-media.ts';
 import { checkedPerson, type OrderedPerson } from '../model/person.ts';
 import type { OrderedDocument } from '../model/types.ts';
 import {
   ORDERED_PROTOCOL_VERSION,
   type OrderedPresenceState,
-  type OrderedEventMessage,
   type OrderedReloadReason,
   type OrderedRefuseMessage,
   type OrderedServerMessage,
   type OrderedWelcomeMessage,
 } from '../protocol/messages.ts';
 import { placeOfPoint, type OrderedPlacedRange } from './caret.ts';
+import {
+  followReason,
+  followResult,
+  nextCopy,
+  type OrderedFollowing,
+  type OrderedNextCopy,
+} from './follow.ts';
 import { checkedIdentity, defaultParagraphStyle, sessionNamespace } from './identity.ts';
 import {
   defaultOrderedSchedule,
@@ -34,191 +37,31 @@ import {
   type OrderedReconnect,
   type OrderedSchedule,
 } from './link.ts';
-import { openOrderedCheckpoint, orderedCheckpointBase, OrderedWordFileError } from './open.ts';
+import {
+  openOrderedCheckpoint,
+  orderedCheckpointBase,
+  OrderedWordFileError,
+  type OrderedWordFile,
+} from './open.ts';
 import { OrderedRefusal } from '../model/refusal.ts';
 import type { OrderedBlobRefusalCode } from '../protocol/blobs.ts';
-import {
-  OrderedMediaReads,
-  type OrderedMediaReader,
-  type OrderedMediaReadResult,
-} from './media-reads.ts';
-import {
-  OrderedMediaUploads,
-  type OrderedMediaUploader,
-  type OrderedMediaUploadResult,
-} from './media-uploads.ts';
+import { OrderedMediaReads, type OrderedMediaReadResult } from './media-reads.ts';
+import { OrderedMediaUploads, type OrderedMediaUploadResult } from './media-uploads.ts';
 import { OrderedDirty, OrderedPublisher } from './publish.ts';
 import type { OrderedClientRefusalReport } from './refusal.ts';
-import { OrderedReplica, OrderedReplicaDiverged } from './replica.ts';
+import { OrderedReplica, OrderedReplicaDiverged, type OrderedReplicaOptions } from './replica.ts';
 import { OrderedSessionBase, type OrderedSessionCore } from './session.ts';
-import type { OrderedTransport } from './transport.ts';
+import type {
+  OrderedCollaborationHandle,
+  OrderedCollaborationOptions,
+  OrderedCollaborationSession,
+} from './types.ts';
 
-/** How a host creates an ordered client. @public */
-export interface OrderedCollaborationOptions {
-  readonly transport: OrderedTransport;
-  /** The room's name, as the room server knows it. */
-  readonly room: string;
-  /**
-   * The engine's code version, the same string the room server runs (for example the
-   * `@docx-editor.dev/core` package version): copies apply changes alike only on one code.
-   */
-  readonly code: string;
-  readonly identity: CollaborationIdentity;
-  /**
-   * The person the room stamps for this login, as the host's login gives it: the local copy
-   * stamps it until the room's stamp replaces it. Default: the identity's actor id and name, with
-   * no company.
-   */
-  readonly person?: OrderedPerson;
-  /** The editor port's document id. Default: the room's name. */
-  readonly documentId?: string;
-  readonly sessionId?: string;
-  /**
-   * The namespace of this session's change ids. Default: a new one. A host may keep one for a page
-   * across its reloads: the session counts on past the counters its document holds. Never give
-   * one namespace to two sessions at once.
-   */
-  readonly namespace?: string;
-  /**
-   * Read the room's file `file` from `location`, the place `welcome` names: a room checkpoint
-   * (`writeOrderedCheckpoint`, never a Word file), whose media the client reads through `media`.
-   */
-  readonly roomFile: (location: string, file: number) => Promise<Uint8Array>;
-  /**
-   * Read the room's base a room checkpoint names, by its SHA-256 (`orderedCheckpointBase`): the
-   * Word file the room was first opened from, without the media the room's storage holds
-   * (`OrderedWordFile.wordBase`). It never changes, so a host may serve it to be cached. The bytes
-   * are checked against the hash and the size.
-   */
-  readonly wordBase: (sha256: string) => Promise<Uint8Array>;
-  /**
-   * Read a picture the room stores, by its SHA-256, from `location` (the place `welcome` names
-   * for media). The bytes are checked against the hash and the content type before they show.
-   * Without it, other people's new pictures show no image.
-   */
-  readonly media?: OrderedMediaReader;
-  /**
-   * Store a picture the room does not hold yet, at the place `welcome` names for media. A change
-   * that names the picture waits until it is stored; one the storage refuses is taken back by
-   * name (`blob-refused`).
-   */
-  readonly upload: OrderedMediaUploader;
-  /** Caps on reading the room's base. */
-  readonly limits?: OoxmlPackageLimits;
-  /** Keep edits while the connection is down and send them on reconnect. Default true. */
-  readonly offlineEditing?: boolean;
-  /** A local edit, a pending change or an undo was refused. */
-  readonly onRefused?: (report: OrderedClientRefusalReport) => void;
-  /**
-   * Called when a pending change throws something other than `OrderedRefusal` (a defect) as the
-   * client applies it again. The change was taken back and refused with `apply-failed`; the host
-   * logs the error here.
-   */
-  readonly onApplyError?: (error: unknown, change: OrderedChange) => void;
-  /**
-   * This person only suggests (a party in a room with the suggestions-only policy). The client
-   * then refuses, before it sends, a section break that gives the next section another type, as
-   * the room refuses it (`policy-direct`, reason `package`). The room still checks every change.
-   * Default false.
-   */
-  readonly suggests?: boolean;
-  /** The room said to load again; `unsent` are this person's changes it has not ordered. */
-  readonly onReload?: (reason: OrderedReloadReason, unsent: readonly OrderedChange[]) => void;
-  /**
-   * An event of the room's host, passed on unread (the contract service's broadcasts: a new
-   * discussion, a freeze, a new version). The document does not change.
-   */
-  readonly onEvent?: (event: OrderedEventMessage['event']) => void;
-  /** The clock for a change's date until the room stamps it. Default: the host's `Date.now`. */
-  readonly now?: () => number;
-  /** Timers for reconnects and the join timeout. Default: the host's; null: none. */
-  readonly schedule?: OrderedSchedule | null;
-  /** Waits before each reconnect, in milliseconds. */
-  readonly reconnectDelays?: readonly number[];
-  /** Give up the first join after this long. Default 30 000 ms. */
-  readonly joinTimeoutMs?: number;
-}
-
-/**
- * The editor's collaboration session over an ordered room, and what a host adds.
- *
- * @public
- */
-export interface OrderedCollaborationSession extends EditorCollaborationSession {
-  /** The namespace of this session's change ids. */
-  readonly namespace: string;
-  /** The last order number this copy applied. */
-  order(): number;
-  /** The list this copy holds. Read it; write it only through the session. */
-  orderedDocument(): OrderedDocument;
-  /** This person's changes the room has not ordered, also after a `reload`. */
-  unsentChanges(): readonly OrderedChange[];
-  /** The last refusal the session reported. */
-  lastRefusal(): OrderedClientRefusalReport | null;
-  /**
-   * Ask the room to decide the card that holds `suggestion`, as this copy shows it (an
-   * organiser's decision). Returns the request's change id, or null without a card or a
-   * connection. A card that changed since is refused with `stale-decision` through `onRefused`.
-   */
-  requestDecision(suggestion: string, status: 'accepted' | 'rejected'): string | null;
-  /**
-   * Ask the room to decide, in one change, the cards that hold `suggestions`, each as this copy
-   * shows it (an organiser's Accept All, Reject All, or any choice of several cards). The room
-   * decides each card on its own: a card that changed since stays as it is and the others are
-   * decided. The change is refused with `stale-decision` through `onRefused` only when no card
-   * is as this copy showed it. Returns the request's change id, or null without a
-   * card or a connection. After the room's answer, a card whose suggestions are still pending on
-   * this copy is one the room left because it changed.
-   *
-   * @throws Error (an `ordered-refused` refusal, reason `invalid-change`) for a request the room
-   * would not read, for example more than `ORDERED_CHANGE_LIMITS.decisions` suggestions in all.
-   */
-  requestDecisions(suggestions: readonly string[], status: 'accepted' | 'rejected'): string | null;
-  /**
-   * Add a comment thread of `text` on a range of this editor (from `from` up to `to`; a caret
-   * when they are one place). `text` is plain text, one paragraph for each line (`\n`), of 1 to
-   * `ORDERED_CHANGE_LIMITS.comment` UTF-16 units. The copy shows it at once and sends it in the
-   * next batch; the room stamps the person, whom `orderedDocument().comments.get(id).person`
-   * reads. A refusal takes it back and reports through `onRefused`. Comments never enter the
-   * undo history. Returns the comment's id, or null when the session takes no edit now, the
-   * places are not in one story of the copy, or the copy refuses it.
-   */
-  addComment(
-    text: string,
-    from: CollaborationEditorPosition,
-    to: CollaborationEditorPosition
-  ): string | null;
-  /**
-   * Add a comment thread of `text` on the selection this session's editor holds (the range it
-   * last published, which a host keeps with the editor's `retainSelection` while the person
-   * writes), as `addComment` does. The session reads the selection as places of its copy, as it
-   * reads the caret for typing, so the host maps no paragraphs itself. Null for a caret, a
-   * selection over two stories or in a paragraph the copy does not hold yet.
-   */
-  addSelectionComment(text: string): string | null;
-  /**
-   * Reply with `text` to the thread of comment `comment` (its `w:id`), as `addComment` does: the
-   * reply answers the thread's first comment, and its range sits on that comment's, after the
-   * thread's earlier replies. Returns the reply's id, or null.
-   */
-  replyToComment(comment: string, text: string): string | null;
-  /**
-   * Resolve the thread of comment `comment` (its `w:id`), as `addComment` does: `note`, when
-   * given, is added as this person's last reply, then every comment of the thread is resolved.
-   * The room lets only an organiser resolve. Returns whether the copy took it.
-   */
-  resolveComment(comment: string, note?: string): boolean;
-  /** Connect again now. */
-  reconnect(): void;
-}
-
-/** A created client: the document for the editor, and the session. @public */
-export interface OrderedCollaborationHandle {
-  /** The room's document as `.docx` bytes, for the editor to open. */
-  readonly document: Uint8Array;
-  readonly session: OrderedCollaborationSession;
-  destroy(): void;
-}
+export type {
+  OrderedCollaborationHandle,
+  OrderedCollaborationOptions,
+  OrderedCollaborationSession,
+} from './types.ts';
 
 const RELOAD_CODES: Readonly<Record<OrderedReloadReason, CollaborationFailureCode>> = {
   version: 'protocol-version-mismatch',
@@ -232,15 +75,19 @@ const RELOAD_CODES: Readonly<Record<OrderedReloadReason, CollaborationFailureCod
 };
 
 /**
- * The session follows the room's messages: changes, refusals, saves, presence, and `reload`,
- * after which it keeps the unsent changes for the host.
+ * The session follows the room's messages: changes, refusals, saves, presence, and `reload`. It
+ * follows the room to its next file, and joins again after a takeover or a slow read; any other
+ * `reload` stops it, and it keeps the unsent changes for the host.
  */
 class OrderedClientSession extends OrderedSessionBase implements OrderedCollaborationSession {
   readonly namespace: string;
   readonly #options: OrderedCollaborationOptions;
   readonly #person: OrderedPerson;
   readonly #link: OrderedLink;
+  /** Decisions sent that the room has not answered. */
   readonly #requests = new Set<string>();
+  /** Decisions that wait for this person's earlier changes to go (`#sendDecisions`). */
+  #waiting: OrderedDecideChange[] = [];
   #unsent: readonly OrderedChange[] = [];
   /** A reload or a fatal error stopped the link: `#unsent` names what was not ordered. */
   #ended = false;
@@ -253,9 +100,23 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
    * sends its current file.
    */
   #file = 1;
-  readonly #reads: OrderedMediaReads;
-  readonly #uploads: OrderedMediaUploads;
+  #reads: OrderedMediaReads;
+  #uploads: OrderedMediaUploads;
+  readonly #schedule: OrderedSchedule | null;
   #joined: { resolve: () => void; reject: (error: unknown) => void } | null = null;
+  /** The room welcomed this connection: its frames since reach the copy in order. */
+  #welcomed = false;
+  /** Connections opened so far: a welcome that waited on a file read belongs to the one it came on. */
+  #connections = 0;
+  /** The base of the room's file, by SHA-256: a close keeps it, and the next file opens over it. */
+  #wordBase: { readonly sha256: string; readonly bytes: Uint8Array } | null = null;
+  /**
+   * Why the room said to join again (`reload` with `file`, `writer` or `slow`), until a `welcome`
+   * comes. With `file`, the room moved to its next file: the next join opens it.
+   */
+  #reloaded: OrderedReloadReason | null = null;
+  /** What the follow did, reported once the copy caught up with the next file. */
+  #followed: OrderedFollowing | null = null;
 
   constructor(
     options: OrderedCollaborationOptions,
@@ -281,13 +142,9 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     this.#person = checkedPerson(
       options.person ?? { id: identity.actorId, name: identity.name, org: '' }
     );
-    this.#reads = new OrderedMediaReads(this.media, (result) => this.#mediaRead(result));
-    this.#uploads = new OrderedMediaUploads(
-      options.upload,
-      schedule,
-      options.reconnectDelays,
-      (sha256, result) => this.#uploaded(sha256, result)
-    );
+    this.#reads = this.#newReads();
+    this.#schedule = schedule;
+    this.#uploads = this.#newUploads();
     this.#link = new OrderedLink(
       options.transport,
       {
@@ -296,12 +153,15 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
           type: 'hello',
           room: options.room,
           file: this.#file,
-          last: this.core?.replica.saved ?? 0,
+
+          // A page that follows the room to its next file holds nothing of it yet
+          last: this.#reloaded === 'file' ? 0 : (this.core?.replica.saved ?? 0),
           code: options.code,
           namespace,
         }),
         message: (message) => this.#message(message),
         opened: () => {
+          this.#connections += 1;
           if (this.#presence !== null) this.#queuePresence();
         },
         closed: (reason, next) => this.#closed(reason, next),
@@ -345,8 +205,15 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     return this.core && !this.#ended ? this.core.replica.pending() : this.#unsent;
   }
 
+  unsentDecisions(): readonly string[] {
+    return this.#waiting.map(({ id }) => id);
+  }
+
   reconnect(): void {
-    if (!this.destroyed) this.#link.reconnect();
+    if (!this.destroyed) {
+      this.#welcomed = false;
+      this.#link.reconnect();
+    }
   }
 
   // ---- the room's messages ----
@@ -355,7 +222,19 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     if (this.destroyed) return;
     switch (message.type) {
       case 'welcome':
-        await this.#welcome(message);
+        try {
+          await this.#welcome(message);
+        } catch (error) {
+          // After the first join, the host could not give the room's file now (a file the room
+          // moved on from, a restart): a passing fault, as a dropped link is; the next welcome
+          // names the file. A first join ends by name, and the host decides whether to try again
+          if (!(error instanceof OrderedRoomFileUnavailable) || !this.core) {
+            throw error;
+          }
+
+          this.#link.drop(error.message);
+        }
+
         return;
       case 'changes':
         this.#changes(message.changes);
@@ -392,10 +271,12 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
 
   async #welcome(message: OrderedWelcomeMessage): Promise<void> {
     const core = this.core;
-    if (core) {
-      this.#rejoin(message, core);
-    } else {
+    if (!core) {
       await this.#firstWelcome(message);
+    } else if (message.file !== this.#file) {
+      await this.#follow(message);
+    } else {
+      this.#rejoin(message, core);
     }
   }
 
@@ -404,31 +285,13 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
    * catch up.
    */
   async #firstWelcome(message: OrderedWelcomeMessage): Promise<void> {
-    const bytes = await hostRead(() => this.#options.roomFile(message.location, message.file));
-    const { sha256 } = orderedCheckpointBase(bytes);
-    const wordBase = await hostRead(() => this.#options.wordBase(sha256));
-    if (this.destroyed) {
+    const opened = await this.#openRoomFile(message);
+    if (!opened) {
       return;
     }
 
-    const opened = openOrderedCheckpoint(bytes, {
-      file: message.file,
-      wordBase,
-      ...(this.#options.limits === undefined ? {} : { limits: this.#options.limits }),
-    });
     this.#file = message.file;
-    const replica = new OrderedReplica({
-      doc: opened.document,
-      person: this.#person,
-      namespace: this.namespace,
-      now: this.#options.now ?? (() => Date.now()),
-      ...(this.#options.onApplyError === undefined
-        ? {}
-        : { onApplyError: this.#options.onApplyError }),
-      ...(message.contentLockPolicy === undefined
-        ? {}
-        : { contentLockPolicy: message.contentLockPolicy }),
-    });
+    const replica = new OrderedReplica({ doc: opened.document, ...this.#replicaSettings(message) });
     this.core = {
       replica,
       base: opened.base,
@@ -436,8 +299,8 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     };
 
     // The room's storage holds the media a checkpoint names: a copy of it needs no upload
-    for (const item of opened.document.resources.fileMedia.values()) {
-      this.media.markStored(item.sha256);
+    for (const sha256 of orderedNamedMedia(opened.document)) {
+      this.media.markStored(sha256);
     }
 
     this.publisher = new OrderedPublisher(opened.document, opened.base, {
@@ -448,18 +311,118 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     this.#joinTarget = message.n;
     this.#take(message.changes);
     replica.markSaved(message.saved);
+    this.#welcomedNow();
     this.#settleJoin();
-    this.#link.welcomed();
   }
 
-  /** A join after a dropped link: check the file, go back to the save, take the room's order. */
-  #rejoin(message: OrderedWelcomeMessage, core: OrderedSessionCore): void {
-    const replica = core.replica;
-    if (message.file !== this.#file) {
-      this.#reload('file');
+  /**
+   * Read the room's file `welcome` names and open it over its base: the base the session holds
+   * when the file names it, else the host's. Null when the session ended meanwhile, or another
+   * connection opened: its own welcome comes next.
+   */
+  async #openRoomFile(message: OrderedWelcomeMessage): Promise<OrderedWordFile | null> {
+    const connection = this.#connections;
+    const bytes = await hostRead(() => this.#options.roomFile(message.location, message.file));
+    const { sha256 } = orderedCheckpointBase(bytes);
+    const held = this.#wordBase?.sha256 === sha256 ? this.#wordBase.bytes : null;
+    const wordBase = held ?? (await hostRead(() => this.#options.wordBase(sha256)));
+    if (this.destroyed || connection !== this.#connections) {
+      return null;
+    }
+
+    const opened = openOrderedCheckpoint(bytes, {
+      file: message.file,
+      wordBase,
+      ...(this.#options.limits === undefined ? {} : { limits: this.#options.limits }),
+    });
+    this.#wordBase = { sha256, bytes: wordBase };
+    return opened;
+  }
+
+  /**
+   * A join onto the room's next file (design D14): open it, put its copy in place of this one with
+   * this person's changes the room did not order, and catch up. The session says what it did
+   * with them, and sends them, once the copy caught up (`#settleJoin`).
+   */
+  async #follow(message: OrderedWelcomeMessage): Promise<void> {
+    const opened = await this.#openRoomFile(message);
+    if (!opened) {
       return;
     }
 
+    // What the room's storage holds: the media the file names, before the carried changes apply
+    const stored = orderedNamedMedia(opened.document);
+
+    // A follow the room closed again during is told first: each follow is told once
+    this.#reportFollow();
+    const decisions = [...this.#requests, ...this.#waiting.map(({ id }) => id)];
+    let copy: OrderedNextCopy;
+    try {
+      copy = this.replaceCore((replaced) =>
+        nextCopy(replaced, opened, this.#replicaSettings(message), message.changes)
+      );
+    } catch (error) {
+      if (error instanceof OrderedReplicaDiverged) {
+        this.#fatal('remote-apply-failed', error.message);
+        return;
+      }
+
+      throw error;
+    }
+
+    this.#followed = { file: message.file, plan: copy.plan, refused: copy.refused, decisions };
+    this.#waiting = [];
+    this.#requests.clear();
+    this.#reloaded = null;
+    this.#file = message.file;
+
+    // The storage holds only what the next file names: a carried change uploads its media again
+    this.#reads.stop();
+    this.#reads = this.#newReads();
+    this.#uploads.stop();
+    this.#uploads = this.#newUploads();
+    this.media.forgetStored();
+    for (const sha256 of stored) {
+      this.media.markStored(sha256);
+    }
+
+    this.#reads.connect(message.blobs ?? null, this.#options.media ?? null);
+    this.#uploads.connect(message.blobs ?? null);
+    this.#joinTarget = message.n;
+    this.#reads.readMissing(opened.document);
+    copy.core.replica.markSaved(message.saved);
+    this.#welcomedNow();
+    this.#settleJoin();
+  }
+
+  /** The replica's settings for a copy of the room's file `welcome` names. */
+  #replicaSettings(message: OrderedWelcomeMessage): Omit<OrderedReplicaOptions, 'doc' | 'counter'> {
+    return {
+      person: this.#person,
+      namespace: this.namespace,
+      now: this.#options.now ?? (() => Date.now()),
+      ...(this.#options.onApplyError === undefined
+        ? {}
+        : { onApplyError: this.#options.onApplyError }),
+      ...(message.contentLockPolicy === undefined
+        ? {}
+        : { contentLockPolicy: message.contentLockPolicy }),
+    };
+  }
+
+  /** The room welcomed this connection, and the copy took its welcome. */
+  #welcomedNow(): void {
+    this.#welcomed = true;
+    this.#link.welcomed();
+  }
+
+  /**
+   * A join after a dropped link, or after a `reload` whose room kept its file: go back to the
+   * save, take the room's order. A first join or a follow not settled yet settles here.
+   */
+  #rejoin(message: OrderedWelcomeMessage, core: OrderedSessionCore): void {
+    const replica = core.replica;
+    this.#reloaded = null;
     if (message.n < replica.saved) {
       this.#fatal(
         'room-generation-changed',
@@ -481,9 +444,14 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     }
 
     replica.markSaved(message.saved);
-    this.setStatus('ready');
-    this.sendQueued();
-    this.#link.welcomed();
+    this.#welcomedNow();
+    if (this.#joined || this.#followed) {
+      this.#joinTarget = message.n;
+      this.#settleJoin();
+    } else {
+      this.setStatus('ready');
+      this.sendQueued();
+    }
   }
 
   /** The room's changes: take back, apply, apply again, publish. */
@@ -514,6 +482,9 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     for (const change of changes) this.#requests.delete(change.id);
     this.#take(changes);
     this.#settleJoin();
+
+    // A change the room's changes took away may have held others back
+    this.sendQueued();
   }
 
   #refuse(message: OrderedRefuseMessage): void {
@@ -545,6 +516,7 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     }
 
     this.#takeBack(replica, ids);
+    this.sendQueued();
   }
 
   /** Take back the person's refused changes by name, and publish what is left. */
@@ -559,16 +531,58 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     this.publishNow(null, held);
   }
 
+  /**
+   * The copy caught up with the room's order at its join: the session is ready. A follow to the
+   * room's next file says what it did with the carried changes first, and sends them.
+   */
   #settleJoin(): void {
     const joined = this.#joined;
+    const followed = this.#followed !== null;
     const core = this.core;
-    if (!joined || !core || core.replica.confirmed < this.#joinTarget) return;
+    if ((!joined && !followed) || !core || core.replica.confirmed < this.#joinTarget) {
+      return;
+    }
+
     this.#joined = null;
+    this.#reportFollow();
     this.setStatus('ready');
-    joined.resolve();
+    joined?.resolve();
+    if (followed) {
+      this.sendQueued();
+    }
   }
 
+  /** Tell the host what the last follow did, once. */
+  #reportFollow(): void {
+    const followed = this.#followed;
+    if (!followed) {
+      return;
+    }
+
+    this.#followed = null;
+    try {
+      this.#options.onFileFollowed?.(followResult(followed));
+    } catch {
+      // A failing host callback must not stop the session
+    }
+  }
+
+  /**
+   * The room said to load again. A room that moved to its next file, or that another process took
+   * or that dropped a slow page, closes the connection next, and the link joins again: onto the
+   * next file, or onto the same file after its save. Any other reason ends the session.
+   */
   #reload(reason: OrderedReloadReason): void {
+    if (reason === 'file' || reason === 'writer' || reason === 'slow') {
+      // Before the first join there is nothing to follow: the next join opens the current file
+      if (this.core) {
+        this.#reloaded = this.#reloaded === 'file' ? 'file' : reason;
+        this.setStatus('disconnected', RELOAD_CODES[reason], `reload: ${reason}`);
+      }
+
+      return;
+    }
+
     this.#unsent = this.core?.replica.pending() ?? [];
     this.#ended = true;
     this.#link.stop();
@@ -593,7 +607,68 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     this.#joined = null;
   }
 
+  /**
+   * Changes go only on a connection the room welcomed, after the join put the person's own lost
+   * changes first, and not while the session follows the room to its next file.
+   */
+  protected override sendQueued(): void {
+    if (this.#welcomed && this.#reloaded !== 'file' && this.#followed === null) {
+      super.sendQueued();
+      this.#sendDecisions();
+    }
+  }
+
+  /**
+   * Send the decisions that wait, once every earlier change of this person went: a decision never
+   * passes one, so the counters of the room's next file tell what the room answered (design D14).
+   */
+  #sendDecisions(): void {
+    const replica = this.core?.replica;
+    for (const change of [...this.#waiting]) {
+      const sent =
+        replica?.sentBefore(change.id) &&
+        this.#link.send({ v: ORDERED_PROTOCOL_VERSION, type: 'decide', change });
+      if (!sent) {
+        return;
+      }
+
+      this.#waiting.shift();
+      this.#requests.add(change.id);
+    }
+  }
+
+  /** A carried change that does not apply on the room's next file is told in the follow's result. */
+  protected override reportRefusal(report: OrderedClientRefusalReport): void {
+    const followed = this.#followed;
+    const id = report.change;
+    if (
+      followed &&
+      id !== undefined &&
+      followed.plan.adopt.some(({ change }) => change.id === id)
+    ) {
+      followed.refused.set(id, followReason(report));
+      return;
+    }
+
+    super.reportRefusal(report);
+  }
+
   // ---- media (design D14) ----
+
+  /** The reads from the room's media location: one queue for each room file the session follows. */
+  #newReads(): OrderedMediaReads {
+    return new OrderedMediaReads(this.media, (result) => this.#mediaRead(result));
+  }
+
+  /** The uploads to the room's media location: one queue for each room file the session follows. */
+  #newUploads(): OrderedMediaUploads {
+    return new OrderedMediaUploads(
+      this.#options.upload,
+      this.#schedule,
+      this.#options.reconnectDelays,
+      (sha256, result) => this.#uploaded(sha256, result)
+    );
+  }
 
   /** A change waits until the room stores the media it names; its upload starts here. */
   protected override mediaReady(change: OrderedChange): boolean {
@@ -672,15 +747,18 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
       this.notifySelections();
     }
 
+    this.#welcomed = false;
     this.core?.replica.markAllUnsent();
 
     // The detail says which try comes next and when, so a host can show a room that keeps
-    // closing the page
+    // closing the page. A page that follows the room to its next file says so
     const detail = next
       ? `${reason.slice(0, 160)}; try ${next.attempt} in ${(next.delayMs / 1000).toFixed(1)} s`
       : reason.slice(0, 200);
-    if (this.core && this.statusState.status() !== 'error')
-      this.setStatus('disconnected', 'transport-disconnected', detail);
+    const code = this.#reloaded === null ? 'transport-disconnected' : RELOAD_CODES[this.#reloaded];
+    if (this.core && this.statusState.status() !== 'error') {
+      this.setStatus('disconnected', code, detail);
+    }
   }
 
   #failed(error: unknown): void {
@@ -724,9 +802,16 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
 
   requestDecisions(suggestions: readonly string[], status: 'accepted' | 'rejected'): string | null {
     const core = this.core;
-    if (!core || !this.#link.open) return null;
+    const open = this.#link.open && this.#welcomed;
+    if (!core || !open || this.#reloaded !== null || this.#followed !== null) {
+      return null;
+    }
+
     const cards = orderedSeenCards(core.replica.doc, suggestions);
-    if (cards.length === 0) return null;
+    if (cards.length === 0) {
+      return null;
+    }
+
     const change = this.validate({
       v: 1,
       id: core.replica.nextId(),
@@ -734,14 +819,12 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
       cards,
       status,
     });
-    if (
-      change.kind !== 'decide' ||
-      !this.#link.send({ v: ORDERED_PROTOCOL_VERSION, type: 'decide', change })
-    ) {
+    if (change.kind !== 'decide') {
       return null;
     }
 
-    this.#requests.add(change.id);
+    this.#waiting.push(change);
+    this.sendQueued();
     return change.id;
   }
 

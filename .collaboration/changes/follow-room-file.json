@@ -1,0 +1,14 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "A client stops at a reload with the reason file, writer, or slow, and hands its unsent changes to the host.",
+  "after": "A client joins the room again by itself and follows the room to its next file, where it applies again the changes the room did not order before it sends them.",
+  "reason": "The wire protocol, the change format, and the checkpoint are unchanged. The room sees an ordinary hello and ordinary changes, and still refuses a change made before its file by its own rule, which the client now shares to drop such changes before it sends them. Released clients keep reloading, and both kinds of client can share a room.",
+  "tests": [
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-follow-file.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/client/editor-restart.test.ts",
+    "packages/core/src/collaboration/ordered/__tests__/room-late-changes.test.ts"
+  ],
+  "changeset": "follow-room-file",
+  "migration": null
+}

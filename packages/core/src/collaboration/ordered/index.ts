@@ -428,6 +428,7 @@ export {
   type OrderedCollaborationOptions,
   type OrderedCollaborationSession,
 } from './client/create.ts';
+export type { OrderedFileFollowed, OrderedFollowDropped } from './client/follow.ts';
 export type { OrderedClientRefusalCode, OrderedClientRefusalReport } from './client/refusal.ts';
 export {
   openOrderedCheckpoint,

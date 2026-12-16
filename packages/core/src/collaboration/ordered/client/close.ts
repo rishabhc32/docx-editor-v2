@@ -31,10 +31,11 @@ export interface OrderedRoomClose {
 }
 
 /**
- * The engine's part of a room's close, run when no client is connected. It cleans the room's
- * document (`compactOrdered`) and writes the next file: a checkpoint of version 6 with the room's
- * last order number, which names the room's base of `base`. Then the cleanup goes back: the room
- * is never seen cleaned, and it is as it was after any outcome.
+ * The engine's part of a room's close, run when the room orders no more changes: no client is
+ * connected, or the host stopped ordering their changes. It cleans the room's document
+ * (`compactOrdered`) and writes the next file: a checkpoint of version 6 with the room's last
+ * order number, which names the room's base of `base`. Then the cleanup goes back: the room is
+ * never seen cleaned, and it is as it was after any outcome.
  *
  * The host opens the next room from the file. It deletes the old file and the log only when the
  * upload of `bytes` gives `sha256` and the room points to the new file. The old file and the log

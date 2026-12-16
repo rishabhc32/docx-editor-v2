@@ -7,6 +7,7 @@ import { orderedIdMinter } from '../change/ids.ts';
 import { applyOrderedChange } from '../change/apply.ts';
 import type { OrderedChange } from '../change/types.ts';
 import { openOrderedWordFile } from '../client/open.ts';
+import { orderedPackageBytes } from '../compose/package.ts';
 import { setStatus } from '../model/mutations.ts';
 import { withUndoRecord } from '../model/undo-record.ts';
 import {
@@ -24,7 +25,7 @@ import {
   textOf,
 } from './change-apply-fixture.ts';
 import { testAttribution, testPerson } from './test-persons.ts';
-import { docx, MATRIX_EXTRAS, p, t } from './word-fixtures.ts';
+import { docx, MATRIX_EXTRAS, p, sdt, t } from './word-fixtures.ts';
 
 const TABLE_OPEN = '<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc>';
 
@@ -204,6 +205,33 @@ describe('delete-paragraph', () => {
     expect(
       refusal(doc, 'ana-1:1', { ...EDIT, kind: 'delete-paragraph', mark: markOf(doc, 0) })
     ).toBe('invalid-edit');
+  });
+
+  // Found by the acceptance run (s10-long): the control's last mark went, the file held an empty
+  // control, and an open gave it its prompt under new ids, so a save and reopen differed
+  test("keeps a control's only paragraph: the control shows its prompt, as after a reopen", () => {
+    const date =
+      '<w:id w:val="5"/><w:date><w:dateFormat w:val="M/d/yyyy"/><w:lid w:val="en-US"/></w:date>';
+    const file = docx(p(t('Before.')) + sdt(date, p(t('1/2/2026'))) + p(t('After.')));
+    const opened = openOrderedWordFile(file, { file: 1 });
+    const doc = opened.document;
+    const before = partsOf(doc);
+    const outcome = apply(
+      doc,
+      'olive-1:1',
+      { ...DIRECT, kind: 'delete-paragraph', mark: markOf(doc, 1) },
+      'Olive'
+    );
+    expect(texts(doc)).toEqual(['Before.', 'Click or tap to enter a date.', 'After.']);
+    const saved = partsOf(doc);
+    expect(saved[0]).toContain('<w:showingPlcHdr/>');
+    const bytes = orderedPackageBytes(doc, opened.base, {
+      missing: 'skip',
+      blobs: () => undefined,
+    });
+    expect(partsOf(openOrderedWordFile(bytes, { file: 2 }).document)).toEqual(saved);
+    revert(doc, 'olive-1:2', outcome.suggestions, 'rejected');
+    expect(partsOf(doc)).toEqual(before);
   });
 });
 

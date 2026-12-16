@@ -768,6 +768,35 @@ export class OrderedSessionBase implements EditorCollaborationSession {
     return this.#carry.move;
   }
 
+  /**
+   * Put a new copy of the room in place of this one (a copy of the room's next file, design D14):
+   * an edit the gate admitted is settled first, then `next` builds the copy from the one it
+   * replaces, and the editor gets the new copy whole. Returns what `next` gave. The undo history
+   * starts again, as after a reload: the steps name the replaced copy's changes. The selection
+   * keeps its places.
+   */
+  protected replaceCore<T extends { readonly core: OrderedSessionCore }>(
+    next: (replaced: OrderedSessionCore) => T
+  ): T {
+    const replaced = this.core;
+    if (!replaced) {
+      throw new Error('The room is not open yet.');
+    }
+
+    this.#settleAdmitted();
+    const held = this.holdSelection();
+    const built = next(replaced);
+    const { core } = built;
+    this.core = core;
+    this.publisher = new OrderedPublisher(core.replica.doc, core.base, {
+      blobs: (sha256) => this.media.bytes(sha256),
+    });
+    this.history.clear();
+    this.#dirty.clear();
+    this.#publish(null, true, held);
+    return built;
+  }
+
   // ---- presence ----
 
   /** Presence names paragraphs by node id, which every copy shares. */

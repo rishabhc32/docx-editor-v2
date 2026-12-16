@@ -82,6 +82,7 @@ const handle = await createOrderedCollaboration({
     storeBytes(location + sha256, contentType, bytes, signal),
   onRefused: (report) => showRefusal(report.code, report.reason),
   onReload: (reason, unsent) => reopenRoom(reason, unsent),
+  onFileFollowed: (result) => reportFollow(result),
 });
 
 const editor = createDocxEditor({
@@ -92,7 +93,7 @@ const editor = createDocxEditor({
 });
 ```
 
-In this example, `CORE_VERSION`, `user`, `fetchBytes`, `storeBytes`, `showRefusal`, and `reopenRoom` are your application's own values and functions.
+In this example, `CORE_VERSION`, `user`, `fetchBytes`, `storeBytes`, `showRefusal`, `reopenRoom`, and `reportFollow` are your application's own values and functions.
 
 Pass the person that your login gives the participant as `person`: a stable `id`, the display `name`, and the company `org`, which is an empty string for no company. Give the room server's actor for this login the same person. The session stamps the person on the participant's changes until the room's stamp replaces it. Without `person`, the session uses the identity's `actorId` and `name`, with no company.
 
@@ -100,7 +101,7 @@ The room writes each participant's changes under the Word name `Name (Org)`, or 
 
 The `roomFile` and `media` callbacks read from the locations that the room server names in `welcome`. The `wordBase` callback reads the base that the room's file names, by its SHA-256 hash, from your storage. The client checks each picture against its SHA-256 hash and content type before it shows the picture. Without `media`, pictures that other participants add show no image.
 
-The room's file is a checkpoint, never a Word file. A checkpoint holds no Word file: it names its base by its SHA-256 hash and size. The base is the Word file that the room was first opened from, without the pictures and other media that your media storage holds. The client reads the base through your `wordBase` callback and checks both before it opens the checkpoint. If the callback rejects, the session status changes to `error` with the code `blob-read`. If the bytes have another size or SHA-256, it changes to `error` with the code `invalid-baseline`. The client reads each picture of the file through your `media` callback, as it reads the pictures that participants add, and waits for those reads before the editor's first document. A copy of a picture of the file needs no upload.
+The room's file is a checkpoint, never a Word file. A checkpoint holds no Word file: it names its base by its SHA-256 hash and size. The base is the Word file that the room was first opened from, without the pictures and other media that your media storage holds. The client reads the base through your `wordBase` callback and checks both before it opens the checkpoint. If `roomFile` or `wordBase` rejects on the first join, the session status changes to `error` with the code `blob-read`, and the join throws. Later, while the session follows the room to its next file, a rejected read counts as a dropped connection: the status changes to `disconnected`, and the session joins again after its reconnect waits. If the bytes have another size or SHA-256, the status changes to `error` with the code `invalid-baseline`. The client reads each picture of the file through your `media` callback, as it reads the pictures that participants add, and waits for those reads before the editor's first document. A copy of a picture of the file needs no upload.
 
 The `upload` callback stores a picture that a participant adds, at the location that `welcome` names for media, before any change that shows the picture goes to the room. Return `{ stored: true }` when your storage holds the bytes, or `{ stored: false, code }` when it refuses them. The codes are `blob-too-large`, `blob-hash`, `blob-type`, and `blob-quota`. The client takes back the edits that use a refused picture and reports them with the reason `blob-refused`. If the callback throws or rejects, the client tries again after the reconnect delays and when it connects again. The client aborts `signal` when the session ends.
 
@@ -116,6 +117,7 @@ The session implements the editor's collaboration session, and adds these member
 | --- | --- |
 | `order()` | Returns the last order number that this copy applied. |
 | `unsentChanges()` | Returns this participant's changes that the room has not ordered, also after a reload. |
+| `unsentDecisions()` | Returns the IDs of this participant's decision requests that still wait for earlier changes, such as a picture's upload. |
 | `lastRefusal()` | Returns the last refusal that the session reported. |
 | `requestDecision(suggestion, status)` | Asks the room to accept or reject the review card that holds the suggestion. |
 | `requestDecisions(suggestions, status)` | Asks the room to accept or reject, in one change, every review card that holds one of the suggestions. Use it for **Accept all**, **Reject all**, and any choice of several cards. |
@@ -274,13 +276,13 @@ In this example, `roomFileBytes`, `fileNumber`, `readBase`, `storedChanges`, `me
 
 `submit` handles each change on its own. In order, it validates the batch, answers a change ID that it already applied with its order number, checks that the change's targets exist, asks the policy, and applies the change. If any step fails, the room refuses that change by name, and the document stays as it was. The other changes in the batch continue.
 
-`OrderedLocalRoom` runs the same server role inside one process, for tests and local hosts. Give it the room's file as `roomFile` and the base that the file names as `wordBase`.
+`OrderedLocalRoom` runs the same server role inside one process, for tests and local hosts. Give it the room's file as `roomFile` and the base that the file names as `wordBase`. `closeFile()` closes the room into its next file as a host's close does, and sends each connection `reload` with the reason `file`. `roomFile(location)` returns the room's file at the location that `welcome` names.
 
 ### Restart and close a room
 
 To restart a room, open its file and create `OrderedRoom` with the stored log. If the log does not rebuild the document, the constructor throws `OrderedRoomOpenError` with one of these codes: `log-invalid`, `log-gap`, `log-repeated-id`, `log-stamp`, or `log-apply`.
 
-To close a room, call `closeOrderedRoom(room, base)` when no participant is connected. It does these steps:
+To close a room, call `closeOrderedRoom(room, base)` when the room orders no more changes: no participant is connected, or the room stopped ordering them. It does these steps:
 
 1. It removes the items that no change can show again, such as the words of a rejected insertion, so the room's file does not grow for the life of the room.
 1. It writes the room's next file: a checkpoint that holds the room's document as data, with the room's last order number. A checkpoint names its base and each picture, workbook, and embedded file by its SHA-256 instead of holding its bytes, so a close never writes the Word file or the pictures again.
@@ -296,6 +298,8 @@ The close writes no Word file. To keep a copy that Word opens, export one with `
 Keep a base while any room file names it. A room that starts from another room's checkpoint has the same base, the one that the first room's upload gave. You can compress the room's file for storage. If you do, stop the decompression at the engine's limit of one part, 64 MiB, because the file is untrusted.
 
 Until the room's record points to the new file, the old file and the log are the room's truth. If a step fails, keep both, report the error, and close the room again later. If the room's file does not open later, open the old file, create the room with the old log, and close the room again.
+
+To close a room that participants have open, stop ordering their changes first. Close the room, store its next file, and then send each connection `reload` with the reason `file` and close it. Each client then joins the next file by itself. For more information, see [Follow a room to its next file](#follow-a-room-to-its-next-file).
 
 A client that joins with an earlier file number receives `reload` with the reason `file`. The room on the new file refuses a change that a participant made before the close with the code `other-file`, and refuses the organiser's `revert` of a direct edit made before the close the same way. After a close, an undo of a participant's own edits from before the close changes nothing.
 
@@ -432,7 +436,34 @@ The room sends `reload` when a client must open the room again. The reason is on
 | `writer`   | Another server process took the room.                                |
 | `slow`     | The client read messages too slowly, and the room stopped its queue. |
 
-After a reload, `onReload` receives the reason and the participant's unsent changes. Open the room again with a new session. Show the unsent changes to the participant, because the new session does not send them for you.
+For the reasons `file`, `writer`, and `slow`, the session joins the room again by itself, and the status is `disconnected` until it is `ready` again. For `writer` and `slow`, it joins the same file after its last save and sends again the changes that the room may have lost. For `file`, it follows the room to its next file.
+
+For the reasons `version`, `protocol`, and `closed`, the session stops, and `onReload` receives the reason and the participant's unsent changes. Open the room again with a new session. Show the unsent changes to the participant, because the new session does not send them for you.
+
+### Follow a room to its next file
+
+A close keeps the room's base and the address of each unit that its file holds, so the participant's changes that the room did not order still apply to the next file. When the room moves to its next file, the session does these steps before it is `ready` again:
+
+1. It joins with no saved order number, reads the next file from the location that `welcome` names, and opens it over the base that it holds.
+1. It puts the next file's copy in place of its own and shows it in the editor. The undo history starts again.
+1. It applies the participant's changes that the room did not order again, in order:
+   - A change that the room answered before the close is not sent again. This happens only when the connection dropped before the close.
+   - A change that undoes a change from before the close is dropped with the reason `other-file`, because the room refuses it.
+   - A change that does not apply to the next file is dropped with the reason of its refusal, such as `unknown-address` for words that the close removed.
+1. It calls `onFileFollowed` once with the result, then sends the changes. It uploads again each picture that the changes name, because the room's storage holds only the media that the next file names.
+
+The result has these members:
+
+| Member | Content |
+| --- | --- |
+| `file` | The room's file number that the session follows now. |
+| `answered` | The IDs of changes that the room answered before the close. |
+| `kept` | The IDs of changes applied again, which the session sends. |
+| `dropped` | The changes not applied again, each as `{ id, reason }`. A decision that the room did not answer before the close has the reason `decision-in-flight`. |
+
+Tell the participant about dropped changes. If every dropped change is an undo, the participant's undo of edits from before the close did nothing. If a decision was dropped, ask the organiser to decide again. If the connection dropped before the close, the room may have decided it already, and its card shows the room's answer.
+
+A decision goes to the room after the participant's earlier changes. A change that waits for its picture's upload holds the decision back. So the room's next file tells exactly which changes the room answered. If you time the room's answer to a decision, start the timer when the request's ID is no longer in `unsentDecisions()`. While the session follows the room, and on any connection that the room has not welcomed yet, `requestDecision` and `requestDecisions` return `null`.
 
 If a room's file is not a checkpoint of this engine's format and version, `openOrderedCheckpoint` throws `OrderedWordFileError` with the reason `not-checkpoint`, `checkpoint-format`, `checkpoint-version`, `checkpoint-base`, or `checkpoint-content`. The reason `checkpoint-base` means that the base bytes have another size or SHA-256 than the checkpoint names. A checkpoint whose fields do not read, do not fit the document's rules, or name media that do not fit the base gives `checkpoint-content`. `openOrderedWordFile` refuses a checkpoint with the reason `checkpoint`, and every open refuses a room file of version 5 or older with the reason `checkpoint-version`.
 

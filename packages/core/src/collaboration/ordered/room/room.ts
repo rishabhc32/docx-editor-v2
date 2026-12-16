@@ -5,8 +5,8 @@
 
 import type { ContentLockPolicy } from '../../../store/package/ooxml-edit.ts';
 import { contentLockPolicyOf } from '../../../store/store/content-lock-policy.ts';
+import { orderedMadeBeforeFile } from '../change/before-file.ts';
 import {
-  mintedChange,
   ORDERED_NAMESPACE_PATTERN,
   orderedIdMinter,
   parseOrderedChangeId,
@@ -457,16 +457,13 @@ export class OrderedRoom {
    * before it (design D14), or null. An editor that opens the file has no undo of such an edit.
    */
   #beforeFile(change: OrderedChange): OrderedRoomRefusal | null {
-    for (const made of [change.id, ...undoneBy(change)]) {
-      const parsed = parseOrderedChangeId(made);
-      const saved = parsed === null ? undefined : this.#fileCounters.get(parsed.namespace);
-      if (parsed !== null && saved !== undefined && parsed.counter <= saved) {
-        const detail = `the room's file holds ${parsed.namespace}:${saved}`;
-        return { id: change.id, code: 'other-file', detail };
-      }
+    const made = orderedMadeBeforeFile(change, this.#fileCounters);
+    if (made === null) {
+      return null;
     }
 
-    return null;
+    const detail = `the room's file holds ${made.namespace}:${made.saved}`;
+    return { id: change.id, code: 'other-file', detail };
   }
 
   #record(change: OrderedStampedChange, namespace: string): void {
@@ -511,19 +508,6 @@ export class OrderedRoom {
 
     this.#record(change, namespace);
   }
-}
-
-/** The earlier changes a change undoes: a revert's direct edits, a take-back's own edits. */
-function undoneBy(change: OrderedChange): readonly string[] {
-  if (change.kind === 'revert') {
-    return change.suggestions.flatMap((id) => mintedChange(id, 'S') ?? []);
-  }
-
-  if (change.kind === 'retract') {
-    return change.undo ?? [];
-  }
-
-  return [];
 }
 
 /** The media a change names, by SHA-256: a group's kind says so in its spec. */

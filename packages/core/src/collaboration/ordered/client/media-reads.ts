@@ -37,6 +37,7 @@ export class OrderedMediaReads {
   readonly #failed = new Set<string>();
   #reader: OrderedMediaReader | null = null;
   #location: string | null = null;
+  #stopped = false;
 
   constructor(media: OrderedMedia, done: (result: OrderedMediaReadResult) => void) {
     this.#media = media;
@@ -89,6 +90,12 @@ export class OrderedMediaReads {
     this.#queue.push({ sha256, contentType: media.contentType, size: media.size, fileMedia });
   }
 
+  /** The room moved to another file: reads in flight count no more, and none starts. */
+  stop(): void {
+    this.#stopped = true;
+    this.#queue.length = 0;
+  }
+
   /** Every read started or queued so far, settled: a read ending starts the next in the queue. */
   async settled(): Promise<void> {
     while (this.#running.size > 0) {
@@ -120,7 +127,14 @@ export class OrderedMediaReads {
     try {
       bytes = await reader(location, media.sha256);
     } catch {
-      this.#fail(media.sha256, 'missing-blob');
+      if (!this.#stopped) {
+        this.#fail(media.sha256, 'missing-blob');
+      }
+
+      return;
+    }
+
+    if (this.#stopped) {
       return;
     }
 

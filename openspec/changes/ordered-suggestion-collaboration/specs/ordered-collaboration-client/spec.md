@@ -67,12 +67,26 @@ Undo SHALL emit a new change that takes back the person's last own change. It SH
 
 ### Requirement: Reconnect and restart
 
-The client SHALL keep pending changes and the undo records of unsaved changes until the server sends `saved`. After a reconnect it SHALL go back to the server's order number and send its own changes again. After a `reload`, it SHALL keep a copy of unsent changes for the host.
+The client SHALL keep pending changes and the undo records of unsaved changes until the server sends `saved`. After a reconnect it SHALL go back to the server's order number and send its own changes again. After a `reload` with the reason `writer` or `slow`, it SHALL connect again by itself. After a `reload` with the reason `version`, `protocol` or `closed`, it SHALL keep a copy of unsent changes for the host.
 
 #### Scenario: Server restart
 
 - **WHEN** the server restarts at order number 57 and the client is at 61
 - **THEN** the client SHALL take back 58 to 61, send its own changes among them again, and end equal to the server
+
+### Requirement: Follow the room to its next file
+
+After a `reload` with the reason `file`, the client SHALL open the room's next file, apply again its own changes that the room did not order, drop those the room would refuse, report each change's outcome to the host, and send the rest.
+
+#### Scenario: The room moves to its next file
+
+- **WHEN** Ana has typed words that the room did not order, and the room closes into its next file
+- **THEN** Ana's client SHALL open the next file, apply her words again, report them as kept, send them, and end equal to the server, with each word once
+
+#### Scenario: A decision waits for an earlier change
+
+- **WHEN** the organiser's picture waits for its upload, the organiser asks for a decision, and the room closes into its next file
+- **THEN** the client SHALL not send the decision before the picture's change, SHALL apply the picture's change again on the next file, upload the picture again, and report the decision as not answered
 
 ### Requirement: Presence
 

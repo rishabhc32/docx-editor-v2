@@ -1,8 +1,9 @@
 // The connection and the room's storage (task 6.6, spec "Reconnect and restart"): a person who
 // edits offline sends the edits when they come back; a room that restarts behind its clients
 // (at 57, while the clients hold 61) gets each client's own lost changes again, under their own
-// ids, and every copy ends equal to it; a room that moves to its next Word file sends `reload`,
-// and the client keeps the changes it did not order.
+// ids, and every copy ends equal to it; a room that closes sends `reload`, and the client keeps
+// the changes it did not order. A client follows a room that moves to its next file
+// (`editor-follow-file.test.ts`).
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { OrderedLocalRoom } from '../../client/local-room.ts';
@@ -186,7 +187,7 @@ describe('connection and storage', () => {
     const unsent = ana.handle.session.unsentChanges();
     expect(unsent).toHaveLength(1);
     ana.handle.session.reconnect();
-    room.reloadAll('file');
+    room.reloadAll('closed');
     await settle();
     expect(ana.handle.session.status()).toBe('error');
     expect(ana.handle.session.statusSnapshot().reason?.code).toBe('room-generation-changed');
@@ -211,10 +212,10 @@ describe('connection and storage', () => {
     const ana = await join(room, 'Ana');
     held = true;
     room.reloadAll('file');
-    // The frame, then the close, in one task
+    // The frame, then the close, in one task: the session follows the room, not a dropped link
     while (queue.length > 0) queue.shift()?.();
     await settle();
-    expect(ana.handle.session.status()).toBe('error');
+    expect(ana.handle.session.status()).toBe('disconnected');
     expect(ana.handle.session.statusSnapshot().reason?.code).toBe('room-generation-changed');
   });
 
@@ -325,7 +326,10 @@ describe('connection and storage', () => {
     converged(first, ana, ben);
     first.reloadAll('file');
     await settle();
-    expect([ana, ben].map((person) => person.handle.session.status())).toEqual(['error', 'error']);
+    expect([ana, ben].map((person) => person.handle.session.status())).toEqual([
+      'disconnected',
+      'disconnected',
+    ]);
 
     const { base } = openOrderedWordFile(FILE, { file: 1 });
     const closed = closeOrderedRoom(first.room, base);

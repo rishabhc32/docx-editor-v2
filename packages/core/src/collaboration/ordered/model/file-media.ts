@@ -66,6 +66,25 @@ export function fileMediaAt(doc: OrderedDocument, part: string): OrderedFileMedi
   return doc.resources.fileMedia.get(partNameKey(part));
 }
 
+/**
+ * The SHA-256 of each picture a room's document names: the loaded file's, and the ones changes
+ * added. A room's storage holds them for the room's file.
+ */
+export function orderedNamedMedia(doc: OrderedDocument): Set<string> {
+  const named = new Set<string>();
+  for (const item of doc.resources.fileMedia.values()) {
+    named.add(item.sha256);
+  }
+
+  for (const resource of doc.resources.added.values()) {
+    if (resource.kind === 'media') {
+      named.add(resource.sha256);
+    }
+  }
+
+  return named;
+}
+
 /** Whether the file's media holds `sha256`: the room's storage holds what a checkpoint names. */
 export function isFileMediaHash(doc: OrderedDocument, sha256: string): boolean {
   for (const item of doc.resources.fileMedia.values()) {

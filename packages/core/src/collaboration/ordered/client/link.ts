@@ -178,10 +178,15 @@ export class OrderedLink {
           return;
         }
 
+        // A message of a connection that was replaced meanwhile counts no more, its failure too
         const message = decoded.value;
         this.#chain = this.#chain
           .then(() => (current() ? this.#host.message(message) : undefined))
-          .catch((error: unknown) => this.#fail(error));
+          .catch((error: unknown) => {
+            if (current()) {
+              this.#fail(error);
+            }
+          });
       },
       close: (reason) => {
         if (!current()) return;
@@ -222,6 +227,16 @@ export class OrderedLink {
       this.#cancelStable = null;
       if (generation === this.#generation && this.#open) this.#attempt = 0;
     }, ORDERED_STABLE_CONNECTION_MS);
+  }
+
+  /** Drop this connection as a dropped link is, and connect again after the waits. */
+  drop(reason: string): void {
+    if (this.#stopped) {
+      return;
+    }
+
+    this.#detach()?.close();
+    this.#dropped(reason);
   }
 
   /** Stop for good. */

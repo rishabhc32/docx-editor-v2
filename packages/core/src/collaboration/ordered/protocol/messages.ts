@@ -197,7 +197,9 @@ export interface OrderedServerPresenceMessage {
 export type OrderedReloadReason = 'version' | 'file' | 'protocol' | 'closed' | 'writer' | 'slow';
 
 /**
- * Load again from the room's file. The client keeps a copy of its unsent changes for the host.
+ * Load again from the room's file. The client joins again by itself for `file`, `writer` and
+ * `slow`, and follows the room to its next file for `file`. For any other reason it stops and
+ * keeps a copy of its unsent changes for the host.
  *
  * @public
  */

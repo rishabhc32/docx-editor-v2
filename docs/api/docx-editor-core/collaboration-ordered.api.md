@@ -629,6 +629,7 @@ export interface OrderedCollaborationOptions {
     readonly offlineEditing?: boolean;
     readonly onApplyError?: (error: unknown, change: OrderedChange) => void;
     readonly onEvent?: (event: OrderedEventMessage['event']) => void;
+    readonly onFileFollowed?: (result: OrderedFileFollowed) => void;
     readonly onRefused?: (report: OrderedClientRefusalReport) => void;
     readonly onReload?: (reason: OrderedReloadReason, unsent: readonly OrderedChange[]) => void;
     readonly person?: OrderedPerson;
@@ -659,6 +660,7 @@ export interface OrderedCollaborationSession extends EditorCollaborationSession 
     requestDecisions(suggestions: readonly string[], status: 'accepted' | 'rejected'): string | null;
     resolveComment(comment: string, note?: string): boolean;
     unsentChanges(): readonly OrderedChange[];
+    unsentDecisions(): readonly string[];
 }
 
 // @public
@@ -1246,6 +1248,14 @@ export interface OrderedFieldResultChange extends OrderedEditBase {
 }
 
 // @public
+export interface OrderedFileFollowed {
+    readonly answered: readonly string[];
+    readonly dropped: readonly OrderedFollowDropped[];
+    readonly file: number;
+    readonly kept: readonly string[];
+}
+
+// @public
 export interface OrderedFileMedia extends OrderedMediaReference {
     readonly entry: number;
 }
@@ -1255,6 +1265,12 @@ export interface OrderedFileStore {
     readonly boundNodes: ReadonlySet<string>;
     readonly root: string;
     readonly storeItemId: string;
+}
+
+// @public
+export interface OrderedFollowDropped {
+    readonly id: string;
+    readonly reason: string;
 }
 
 // @public
@@ -1807,11 +1823,13 @@ export type OrderedLocalLogin = Omit<OrderedActor, 'namespace'>;
 export class OrderedLocalRoom {
     constructor(options: OrderedLocalRoomOptions);
     blob(sha256: string): Uint8Array | undefined;
+    closeFile(): OrderedRoomClose;
     get connections(): number;
     disconnect(namespace?: string): void;
     reloadAll(reason: OrderedReloadReason): void;
     restart(keep: number): void;
     get room(): OrderedRoom;
+    roomFile(location: string): Uint8Array | undefined;
     save(n?: number): void;
     get saved(): number;
     transport(login: OrderedLocalLogin): OrderedTransport;
@@ -1848,6 +1866,7 @@ export interface OrderedMarkFormatChange extends OrderedEditBase {
 // @public
 export class OrderedMedia {
     bytes(sha256: string): Uint8Array | undefined;
+    forgetStored(): void;
     hold(bytes: Uint8Array, contentType: string): OrderedChangeMedia;
     keep(bytes: Uint8Array, media: OrderedChangeMedia, fileMedia?: boolean): boolean;
     markRefused(sha256: string, code: OrderedBlobRefusalCode): void;

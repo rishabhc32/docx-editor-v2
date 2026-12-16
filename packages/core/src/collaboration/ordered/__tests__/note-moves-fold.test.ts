@@ -7,10 +7,12 @@ import { describe, expect, test } from 'bun:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { orderedCardSeen } from '../change/apply-decide.ts';
 import { openOrderedWordFile, type OrderedWordFile } from '../client/open.ts';
+import { composeOrderedPart } from '../compose/compose.ts';
 import { orderedPackageBytes } from '../compose/package.ts';
+import { serializeOoxmlPart } from '../../../store/package/ooxml-tree.ts';
 import type { OrderedDocument } from '../model/types.ts';
 import { apply, at, DIRECT, EDIT, FOOTNOTES, markOf } from './change-apply-fixture.ts';
-import { checkFold, folded, mediaStore } from './fold-check.ts';
+import { checkFold, folded, mediaStore, withCleanup } from './fold-check.ts';
 import { docx, MATRIX_EXTRAS, p, t } from './word-fixtures.ts';
 
 const NOTE_EDIT = { part: FOOTNOTES, mode: 'suggest' } as const;
@@ -290,6 +292,22 @@ describe('a struck note whose other reference stays, decided', () => {
       accepted: ['footnote reference 1', 'footnote 1:', ANNEX],
       rejected: ['footnote reference 1', FEES, ANNEX],
     });
+  });
+
+  // Found by the acceptance run (s25-short): a close's cleanup took the paragraph the note keeps,
+  // so the room's next file wrote the note with none
+  test("a close's cleanup keeps the paragraph the note keeps", () => {
+    for (const reference of [FOOTNOTE, ENDNOTE]) {
+      const room = openOrderedWordFile(fileWith(reference), { file: 1 });
+      const doc = room.document;
+      const suggestions = strikeCopy(doc).flatMap((id) => orderedCardSeen(doc, id) ?? []);
+      apply(doc, 'olga:1', { kind: 'decide', cards: [{ suggestions }], status: 'accepted' });
+      const notes = () =>
+        [...doc.stories.keys()]
+          .filter((name) => /notes\.xml$/.test(name))
+          .map((name) => serializeOoxmlPart(composeOrderedPart(doc, name).part));
+      expect(withCleanup(doc, notes)).toEqual(notes());
+    }
   });
 
   // Both paragraphs of the note struck: the accept joins the first into the last, so the note
