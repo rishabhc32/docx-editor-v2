@@ -117,8 +117,9 @@ export class OrderedMedia {
   }
 
   /**
-   * The room moved to its next file, whose storage holds only the media the file names (design
-   * D14): no blob counts as stored or uploading any more. A refusal stays.
+   * The room's storage may not hold what it held: the room moved to its next file, whose storage
+   * holds only the media the file names, or restarted (design D14). No blob counts as stored or
+   * uploading any more. A refusal stays.
    */
   forgetStored(): void {
     for (const [sha256, state] of this.#uploads) {

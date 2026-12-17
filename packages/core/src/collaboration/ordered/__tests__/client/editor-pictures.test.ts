@@ -371,7 +371,14 @@ describe('pictures in an ordered room: every edit, decisions, faults', () => {
     await settle(4);
     expect(r.blob(GIF_HASH)).toEqual(GIF);
     expect(r.room.order).toBe(0);
+
+    // The room may have restarted meanwhile, with a storage that does not hold the picture: the
+    // page uploads it again before its change goes
     ben.handle.session.reconnect();
+    await settle(24);
+    expect(held.waiting).toHaveLength(1);
+    expect(r.room.order).toBe(0);
+    held.goAll();
     await settle(24);
     expect(held.waiting).toHaveLength(0);
     expect(ben.refusals).toEqual([]);

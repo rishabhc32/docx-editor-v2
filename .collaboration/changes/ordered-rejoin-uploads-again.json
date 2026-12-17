@@ -1,0 +1,10 @@
+{
+  "impact": "compatible",
+  "fields": [],
+  "before": "After a join on the same file, a client kept every picture it had uploaded as stored. A room that restarted with a storage that did not hold an upload no change named yet refused the picture's change as missing-blob, and every later change that named the picture, until the page reloaded.",
+  "after": "On every join, a client counts as stored only the media that the room's file and its saved changes name. A change that names any other picture uploads it again first.",
+  "reason": "The wire protocol, the change format, and the checkpoint are unchanged. The room sees an ordinary upload and an ordinary change. A storage that held the picture stores it again under the same hash; the only cost is an occasional extra upload.",
+  "tests": ["packages/core/src/collaboration/ordered/__tests__/client/editor-follow-file.test.ts"],
+  "changeset": "ordered-rejoin-uploads-again",
+  "migration": null
+}

@@ -74,6 +74,11 @@ The client SHALL keep pending changes and the undo records of unsaved changes un
 - **WHEN** the server restarts at order number 57 and the client is at 61
 - **THEN** the client SHALL take back 58 to 61, send its own changes among them again, and end equal to the server
 
+#### Scenario: A restart loses an upload
+
+- **WHEN** the organiser's picture is stored, and the server restarts before it orders the picture's change, with a storage that does not hold the picture
+- **THEN** the client SHALL upload the picture again before it sends the change, and end equal to the server
+
 ### Requirement: Follow the room to its next file
 
 After a `reload` with the reason `file`, the client SHALL open the room's next file, apply again its own changes that the room did not order, drop those the room would refuse, report each change's outcome to the host, and send the rest.

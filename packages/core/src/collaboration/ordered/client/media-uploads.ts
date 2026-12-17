@@ -109,8 +109,14 @@ export class OrderedMediaUploads {
     this.#pump();
   }
 
-  /** Upload a blob the room does not hold yet. */
+  /** Upload a blob the room does not hold yet. A blob already on its way goes on as it is. */
   start(blob: OrderedHeldBlob): void {
+    const { sha256 } = blob;
+    const queued = this.#queue.some((next) => next.blob.sha256 === sha256);
+    if (queued || this.#running.has(sha256) || this.#failed.has(sha256)) {
+      return;
+    }
+
     this.#queue.push({ blob, tries: 0 });
     this.#pump();
   }

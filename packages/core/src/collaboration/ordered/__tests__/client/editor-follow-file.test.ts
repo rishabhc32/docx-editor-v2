@@ -718,6 +718,50 @@ describe('a page follows its room to the next file', () => {
     expect(editorTexts(cy)[0]).toBe('\uFFFCThe fee is 100 USD.');
   });
 
+  test('a picture a restarted room does not hold uploads again before its change goes', async () => {
+    const room = localRoom();
+
+    // The first upload answers stored, then the room restarts with a storage that does not hold
+    // the picture, as a host that rebuilds what it holds from the room's file and log
+    const login = { person: testPerson('Olive'), ...ORGANISER };
+    const store = room.uploader(login);
+    let uploads = 0;
+    const upload: OrderedMediaUploader = async (blob) => {
+      uploads += 1;
+      if (uploads > 1) {
+        return store(blob);
+      }
+
+      room.restart(room.room.order);
+      await settle();
+      return { stored: true };
+    };
+    const olive = await member(room, 'Olive', {
+      mode: 'edit',
+      login: ORGANISER,
+      upload,
+      imageDecodePort: decodePort(),
+    });
+    caretAt(olive, 0, 0);
+    const added = await olive.editor.executeImageCommand({
+      type: 'insertImage',
+      data: GIF,
+      mime: 'image/gif',
+      widthPoints: 24,
+      heightPoints: 24,
+    });
+    expect(added.ok).toBe(true);
+    await settle(16);
+    expect(room.room.order).toBe(0);
+
+    await rejoin(olive);
+    await settle(16);
+    expect(uploads).toBe(2);
+    expect(room.blob(GIF_HASH)).toEqual(GIF);
+    expect(room.room.order).toBe(1);
+    converged(room, olive);
+  });
+
   test('a decision goes once the changes before it went, not the ones after it', async () => {
     const room = localRoom();
     const login = { person: testPerson('Olive'), ...ORGANISER };

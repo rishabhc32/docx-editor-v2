@@ -299,10 +299,7 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     };
 
     // The room's storage holds the media a checkpoint names: a copy of it needs no upload
-    for (const sha256 of orderedNamedMedia(opened.document)) {
-      this.media.markStored(sha256);
-    }
-
+    this.#storageHolds(orderedNamedMedia(opened.document));
     this.publisher = new OrderedPublisher(opened.document, opened.base, {
       blobs: (sha256) => this.media.bytes(sha256),
     });
@@ -381,11 +378,7 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     this.#reads = this.#newReads();
     this.#uploads.stop();
     this.#uploads = this.#newUploads();
-    this.media.forgetStored();
-    for (const sha256 of stored) {
-      this.media.markStored(sha256);
-    }
-
+    this.#storageHolds(stored);
     this.#reads.connect(message.blobs ?? null, this.#options.media ?? null);
     this.#uploads.connect(message.blobs ?? null);
     this.#joinTarget = message.n;
@@ -393,6 +386,17 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     copy.core.replica.markSaved(message.saved);
     this.#welcomedNow();
     this.#settleJoin();
+  }
+
+  /**
+   * The media the room's storage holds as this copy joins: no other blob counts as stored, so a
+   * change that names one uploads it first. An upload on its way goes on. A refusal stays.
+   */
+  #storageHolds(stored: Iterable<string>): void {
+    this.media.forgetStored();
+    for (const sha256 of stored) {
+      this.media.markStored(sha256);
+    }
   }
 
   /** The replica's settings for a copy of the room's file `welcome` names. */
@@ -436,6 +440,10 @@ class OrderedClientSession extends OrderedSessionBase implements OrderedCollabor
     this.#uploads.connect(message.blobs ?? null);
     const held = this.holdSelection();
     this.dirty(replica.rollbackToSaved());
+
+    // A restarted room's storage may not hold an upload no change named yet: what the save names
+    // stays stored, and a change that names anything else uploads it again
+    this.#storageHolds(orderedNamedMedia(replica.doc));
     this.#take(message.changes, held);
 
     // The catch-up did not apply: the session ended
